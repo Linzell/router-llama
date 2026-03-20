@@ -1,0 +1,56 @@
+fastapi
+uvicorn[standard]
+python-multipart
+langchain
+langchain-community
+langchain-huggingface
+langchain-qdrant
+redis
+qdrant-client
+pydantic
+pydantic-settings
+python-dotenv
+# NumPy must stay below 2.0 — PaddlePaddle 2.6.x was compiled against the
+# NumPy 1.x C API.  NumPy 2.0 changed that API in a breaking way, causing
+# a segfault when PaddlePaddle loads its C extension at model-init time.
+# DO NOT remove this pin or upgrade numpy to 2.x without first rebuilding
+# PaddlePaddle from source against numpy 2.x.
+numpy<2.0
+httpx
+transformers
+torch
+sentence-transformers
+
+# Image decoding for OCR — used by utils/ocr.py (OcrProcessor.extract_from_bytes)
+Pillow
+
+# ── PaddleOCR / PaddlePaddle ──────────────────────────────────────────────────
+# paddlepaddle (CPU) and paddleocr are NOT listed here because paddlepaddle
+# requires a non-PyPI index (Baidu-hosted).  Both are installed in the
+# Dockerfile in the correct order BEFORE this requirements.txt is processed.
+#
+# Version pins:
+#   paddlepaddle==2.6.2  — last stable 2.x CPU wheel (Python 3.8–3.11)
+#   paddleocr==2.7.3     — last 2.x release before paddlex was introduced
+#
+# WHY 2.x and not 3.x?
+#   paddleocr 3.x pulls in paddlex, which imports langchain.docstore.document.
+#   That module was removed in langchain >= 0.1 (our stack uses modern langchain).
+#   Result: ModuleNotFoundError: No module named 'langchain.docstore'
+#   Staying on 2.x avoids the paddlex dependency entirely.
+#
+# WHY numpy<2.0?
+#   PaddlePaddle 2.6.x was compiled against the NumPy 1.x C API.
+#   NumPy 2.0 changed that API in a breaking way → segfault at model init.
+#   The numpy pin above enforces this constraint for all packages in this file.
+#
+# paddleocr 2.x uses the ocr.ocr() API — handled by OcrProcessor._parse_v2().
+#
+# For local development outside Docker, run these two commands manually first:
+#
+#   pip install "numpy<2.0"
+#   pip install paddlepaddle==2.6.2 \
+#       -i https://www.paddlepaddle.org.cn/packages/stable/cpu/
+#   pip install "paddleocr==2.7.3"
+#
+# then: pip install -r requirements.txt

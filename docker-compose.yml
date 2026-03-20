@@ -1,0 +1,171 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# router-llama / docker-compose.yml
+#
+# Services
+# ────────
+#   redis   — short-term conversation memory (Redis 7+)
+#   qdrant  — long-term semantic memory (vector store)
+#   api     — router-llama FastAPI application
+#
+# Quick start
+# ───────────
+#   cp .env.example .env          # fill in MODEL_ENDPOINT_1 at minimum
+#   docker compose build api      # bakes embedding + OCR models into the image
+#   docker compose up -d
+#
+# Rebuilding after config changes
+# ────────────────────────────────
+#   Embedding model changed  →  docker compose build --no-cache api
+#   OCR_LANG changed         →  docker compose build --build-arg OCR_LANG=<lang> api
+#   Code change only         →  docker compose up -d --build api   (no --no-cache needed)
+#
+# Volumes
+# ───────
+#   redis-data    — Redis persistence (AOF / RDB)
+#   qdrant-data   — Qdrant vector storage
+#   paddle-cache  — PaddleOCR model cache (only useful when PRELOAD_OCR_MODELS=false
+#                   at build time; keeps runtime downloads across container restarts)
+# ─────────────────────────────────────────────────────────────────────────────
+
+services:
+    # ── Redis — short-term conversation memory ────────────────────────────────
+    redis:
+        image: redis:7-alpine
+        container_name: redis-memory
+        restart: unless-stopped
+        volumes:
+            - redis-data:/data
+        # Persist to disk so history survives a container restart.
+        command: redis-server --appendonly yes
+        healthcheck:
+            test: ['CMD', 'redis-cli', 'ping']
+            interval: 10s
+            timeout: 5s
+            retries: 5
+            start_period: 5s
+
+    # ── Qdrant — long-term semantic memory ────────────────────────────────────
+    qdrant:
+        image: qdrant/qdrant:latest
+        container_name: qdrant-memory
+        restart: unless-stopped
+        volumes:
+            - qdrant-data:/qdrant/storage
+        environment:
+            - QDRANT__SERVICE__LOG_LEVEL=INFO
+        healthcheck:
+            # Qdrant exposes a /readyz HTTP endpoint on port 6333.
+            # We prefer curl over the raw TCP trick because it validates that
+            # Qdrant is actually serving requests, not just accepting connections.
+            # Falls back to the TCP probe on images without curl.
+            test:
+                - 'CMD-SHELL'
+                - >
+                    curl -sf http://localhost:6333/readyz ||
+                    bash -c "echo > /dev/tcp/localhost/6333" 2>/dev/null ||
+                    exit 1
+            interval: 15s
+            timeout: 10s
+            start_period: 30s
+            retries: 5
+
+    # ── router-llama API ──────────────────────────────────────────────────────
+    api:
+        build:
+            context: .
+            args:
+                # ── Embedding model ───────────────────────────────────────────
+                # Must match MEMORY_EMBEDDING_MODEL in .env.
+                # Weights are baked into the image at build time — no cold
+                # download on first request.  Rebuild after changing this value.
+                MEMORY_EMBEDDING_MODEL: ${MEMORY_EMBEDDING_MODEL:-sentence-transformers/all-MiniLM-L6-v2}
+
+                # ── OCR languages ─────────────────────────────────────────────
+                # Comma-separated list of EasyOCR language codes to pre-download
+                # at build time.  Common values:
+                #   en,fr          — English + French (default)
+                #   en,fr,de,es    — Western-European catch-all
+                #   en,ch_sim      — English + Simplified Chinese
+                #   en,ar          — English + Arabic
+                #   en,cyrillic    — English + Russian/Slavic
+                # Full list: https://www.jaided.ai/easyocr/
+                # Tip: set OCR_LANGUAGES in .env and it flows here automatically.
+                OCR_LANG: ${OCR_LANG:-latin}
+
+                # ── OCR model pre-warm ────────────────────────────────────────
+                # Set to "false" for faster builds (CI, low-bandwidth).
+                # Models will be downloaded on the first OCR request instead and
+                # cached in the paddle-cache volume.
+                PRELOAD_OCR_MODELS: ${PRELOAD_OCR_MODELS:-true}
+
+        container_name: router-llama-api
+        ports:
+            - '${API_PORT:-8000}:8000'
+
+        # .env is the primary source of all runtime configuration.
+        # Values set explicitly in `environment` below override .env.
+        env_file:
+            - .env
+
+        environment:
+            # ── Infrastructure ────────────────────────────────────────────────
+            # Override .env defaults to use Docker service DNS names.
+            - REDIS_HOST=redis
+            - REDIS_PORT=6379
+            - QDRANT_HOST=qdrant
+            - QDRANT_PORT=6333
+
+            # ── OCR runtime settings ──────────────────────────────────────────
+            # These are read from .env by default; document them here so
+            # `docker compose config` shows the full picture.
+            #
+            # OCR_ENABLED=true          — set to false on low-RAM deployments
+            # OCR_LANG=latin            — must match the OCR_LANG build arg above
+            # OCR_CONFIDENCE_THRESHOLD=0.5  — lower to ~0.3 for degraded scans
+            # OCR_WARMUP=true               — pre-loads model during startup
+            #
+            # These are NOT overridden here; they come from .env so a single
+            # file controls both build-time and runtime language selection.
+
+            # ── Vision model (Phase 3) ────────────────────────────────────────
+            # Uncomment when a vision-capable llama-server is deployed.
+            # The router will route image requests to this endpoint instead of
+            # falling back to OCR.
+            # - VISION_MODEL_ENDPOINT=http://host.docker.internal:8002
+
+        volumes:
+            # EasyOCR model cache — only relevant when PRELOAD_OCR_MODELS=false
+            # at build time.  Persists runtime model downloads across restarts so
+            # the ~96 MB download (en+fr) happens at most once per host.
+            # Remove this entry (and the ocr-model-cache volume below) if you
+            # always build with PRELOAD_OCR_MODELS=true.
+            - paddle-cache:/root/.paddleocr
+
+        depends_on:
+            redis:
+                condition: service_healthy
+            qdrant:
+                condition: service_healthy
+
+        restart: unless-stopped
+
+        # Override the healthcheck start_period to give the API time to
+        # initialise Redis + Qdrant connections and warm up the OCR model.
+        healthcheck:
+            test: ['CMD', 'curl', '-sf', 'http://localhost:8000/health']
+            interval: 30s
+            timeout: 10s
+            start_period: 90s
+            retries: 3
+
+# ── Named volumes ─────────────────────────────────────────────────────────────
+volumes:
+    redis-data:
+        # Uncomment to use an external volume managed outside Compose:
+        # external: true
+    qdrant-data:
+    paddle-cache:
+        # Stores PaddleOCR detection + recognition model weights.
+        # ~16 MB for the default PP-OCRv3 latin model.
+        # Shared across api container restarts; safe to delete to force
+        # a fresh download (will happen automatically on next OCR request).

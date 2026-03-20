@@ -1,0 +1,54 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# router-llama .gitignore
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Environment — never commit secrets
+.env
+.build.env
+
+# Model cache — weights are large binary files, pre-downloaded locally via:
+#   python scripts/pull_model.py
+# The .gitkeep placeholder IS tracked so the empty directory exists on clone.
+model_cache/*
+!model_cache/.gitkeep
+
+# PaddleOCR pre-download cache — model weights downloaded locally via:
+#   python scripts/pull_ocr_models.py
+# The .gitkeep placeholder IS tracked so the empty directory exists on clone.
+# Re-run the script whenever OCR_LANG changes.
+paddle_model_cache/*
+!paddle_model_cache/.gitkeep
+
+# PaddleOCR runtime model cache — downloaded on first OCR use or at build time.
+# Never commit model weights.
+.paddleocr/
+paddle_cache/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# macOS
+.DS_Store
+.DS_Store?
+._*
+
+# Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*.bak
+
+# Environment — never commit real secrets; .env.example IS committed as a template
+.env
+.build.env
+# .env.example is intentionally tracked — do NOT add it here

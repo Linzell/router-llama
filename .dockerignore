@@ -1,0 +1,47 @@
+__pycache__
+*.pyc
+.env
+.git
+.gitignore
+*.md
+.DS_Store
+
+# ── Tests ─────────────────────────────────────────────────────────────────────
+# Test suite and fixtures are not needed inside the production image.
+tests/
+conftest.py
+pytest.ini
+pyproject.toml
+setup.cfg
+
+# ── PaddleOCR runtime cache (host ~/.paddleocr) ───────────────────────────────
+# The host's ~/.paddleocr/ and any local paddle_cache/ must never leak into
+# the build context — OCR models come from paddle_model_cache/ (see below).
+.paddleocr/
+paddle_cache/
+
+# ── paddle_model_cache/ is intentionally NOT ignored ─────────────────────────
+# It must be included in the build context so the Dockerfile can COPY it into
+# PADDLE_HOME (/root/.paddleocr) before the PRELOAD_OCR_MODELS step runs.
+# When populated via `python scripts/pull_ocr_models.py`, the pre-downloaded
+# weights are baked into the image layer — no network fetch at build time.
+# If empty (first build / CI), the PRELOAD step downloads from the network.
+# Populate it with:  python scripts/pull_ocr_models.py [--lang <lang>]
+# Then rebuild with: docker compose build api
+
+# ── model_cache/ is intentionally NOT ignored ────────────────────────────────
+# It must be included in the build context so the Dockerfile can COPY it into
+# the HuggingFace hub layer (embedding model weights baked into the image).
+# Populate it first with:  python scripts/pull_model.py
+# Then rebuild with:       docker compose build api
+
+# ── Scripts ───────────────────────────────────────────────────────────────────
+# Utility scripts are only used on the developer / CI machine, not at runtime.
+scripts/
+
+# ── Temporary / editor files ──────────────────────────────────────────────────
+*.swp
+*.swo
+*.bak
+.vscode/
+.idea/
