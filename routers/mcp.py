@@ -10,7 +10,7 @@ MCP Protocol: https://modelcontextprotocol.io
 from __future__ import annotations
 
 import logging
-from typing import Any, Optional
+from typing import Any
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
@@ -20,32 +20,40 @@ logger = logging.getLogger("mcp")
 router = APIRouter(prefix="/mcp", tags=["mcp"])
 
 
-async def get_tools(request: Request) -> list[dict[str, Any]]:
+def _get_tools(request: Request) -> list[dict[str, Any]]:
     """Get all available tools from the tool registry."""
-    tool_registry: Any = request.app.state.tool_registry
-    if tool_registry is None:
+    try:
+        tool_registry: Any = getattr(request.app.state, 'tool_registry', None)
+        if tool_registry is None:
+            return []
+        return tool_registry.get_enabled_tools_schema()
+    except Exception as e:
+        logger.error("get_tools error: %s", e)
         return []
-    
-    schemas = tool_registry.get_enabled_tools_schema()
-    return schemas
 
 
-async def get_skills(request: Request) -> list[dict[str, Any]]:
+def _get_skills(request: Request) -> list[dict[str, Any]]:
     """Get all available skills from the skill registry."""
-    skill_registry: Any = getattr(request.app.state, 'skill_registry', None)
-    if skill_registry is None:
+    try:
+        skill_registry: Any = getattr(request.app.state, 'skill_registry', None)
+        if skill_registry is None:
+            return []
+        return skill_registry.get_tool_schemas()
+    except Exception as e:
+        logger.error("get_skills error: %s", e)
         return []
-    
-    return skill_registry.get_tool_schemas()
 
 
-async def get_agents(request: Request) -> list[dict[str, Any]]:
+def _get_agents(request: Request) -> list[dict[str, Any]]:
     """Get all available agents from the agent registry."""
-    agent_registry: Any = getattr(request.app.state, 'agent_registry', None)
-    if agent_registry is None:
+    try:
+        agent_registry: Any = getattr(request.app.state, 'agent_registry', None)
+        if agent_registry is None:
+            return []
+        return agent_registry.get_tool_schemas()
+    except Exception as e:
+        logger.error("get_agents error: %s", e)
         return []
-    
-    return agent_registry.get_tool_schemas()
 
 
 @router.post("")
@@ -90,19 +98,12 @@ async def mcp_handler(request: Request) -> JSONResponse:
         })
     
     elif method == "tools/list":
-        # Get all tools (basic tools)
-        tools = await get_tools(request)
-        
-        # Also get skills and agents
-        skills = await get_skills(request)
-        agents = await get_agents(request)
-        
-        # Combine all
-        all_items = tools + skills + agents
+        # Get only basic tools (not skills/agents for now)
+        tools = _get_tools(request)
         
         # Convert to MCP format
         mcp_tools = []
-        for item in all_items:
+        for item in tools:
             func = item.get("function", {})
             mcp_tools.append({
                 "name": func.get("name", ""),

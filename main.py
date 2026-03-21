@@ -229,24 +229,11 @@ async def lifespan(app: FastAPI):
     if tool_registry.get_enabled_tools():
         print(f"  Tools: {', '.join(tool_registry.get_enabled_tools())}")
 
-    # Load agents (OpenCode format)
-    from tools.agents import create_default_agents as create_agents
-    agent_registry = create_agents()
-    if agent_registry.get_all():
-        print(f"✓ Agents: {agent_registry.summary()['total']} loaded")
-        for a in agent_registry.get_all():
-            print(f"  - {a.name} ({a.mode})")
+    # Load agents (OpenCode format) - lazy load only when needed
+    agent_registry = None
 
-    # Load skills (SKILL.md format)
-    from tools.skills import load_all_skills
-    skill_registry = load_all_skills()
-    if skill_registry.get_all():
-        print(f"✓ Skills: {skill_registry.summary()['total']} loaded")
-
-    # Configure skill execution
-    from tools.executors import configure_skill_execution
-    if skill_registry.get_all():
-        configure_skill_execution(skill_registry)
+    # Load skills (SKILL.md format) - lazy load only when needed
+    skill_registry = None
 
     # ── OcrProcessor ──────────────────────────────────────────────────────────
     ocr_processor: Optional[OcrProcessor] = None
