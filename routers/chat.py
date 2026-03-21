@@ -1,6 +1,28 @@
 """
 router-llama / routers/chat.py
 
+Performance optimisations (v2)
+───────────────────────────────
+• _build_messages async     — awaits memory.build_context_messages() which
+                              now fires Redis + Qdrant concurrently via
+                              asyncio.gather (see memory.py).
+
+• _persist background task  — in the non-streaming path, _persist() is fired
+                              as asyncio.create_task() so the response is
+                              returned to the client immediately.  Previously
+                              _persist blocked the response for ~100-200 ms
+                              (embed + dedup check + Qdrant write).
+
+• _stream_with_memory       — same fire-and-forget for the streaming path;
+                              the [DONE] sentinel is yielded before persist
+                              starts.
+
+• openai_list_models        — upstream /v1/models probes run concurrently via
+                              asyncio.gather instead of sequentially.
+
+• Per-request timing        — every completed request logs its total handler
+                              duration at DEBUG level.
+
 Two sets of endpoints:
 
   OpenAI-compatible (for OpenCode, openai-python, curl --openai, etc.)
@@ -48,14 +70,17 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 import uuid
 from typing import Any, AsyncIterator, Optional
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from models.llm import LLMRouter
 from models.memory import MemoryManager
 from pydantic import BaseModel, ConfigDict
+from tools import ToolRegistry, handle_tool_calls, inject_tools
+from tools.context import set_request_context
 
 from routers.image_handler import resolve_image_content
 
@@ -66,32 +91,8 @@ router = APIRouter()
 # ── System prompt ─────────────────────────────────────────────────────────────
 
 _MEMORY_SYSTEM_PROMPT = """You are a helpful AI assistant with persistent memory.
-
-Memory capabilities:
-- Short-term memory: the recent turns of this conversation are automatically \
-tracked and injected into context.
-- Long-term memory: you can store information permanently across sessions. \
-To trigger storage, the user's message must contain one of these keywords: \
-"remember", "save", or "note that" (case-insensitive). Example: \
-"Remember that my project uses Python 3.11."
-- Recall: at the start of each request, semantically relevant memories from \
-past conversations are retrieved and prepended to this system message under \
-the heading "Relevant context from previous conversations".
-
-When the user asks whether you have memory: you do. Conversation history is \
-tracked automatically. Explicitly stored facts persist across sessions.
-When relevant past context appears above, use it naturally in your answer.
-
-Image support: this server automatically processes images that users upload. \
-When a user message contains an <attached_image> block, that block was \
-injected by the system — it was NOT typed by the user. It contains text \
-that is readable in the image the user sent you in this conversation. \
-The user did not paste OCR output from somewhere else; they simply attached \
-an image and the system made its text content available to you. \
-Treat it as content you can see directly in this conversation. \
-Answer questions about it naturally without mentioning OCR, text extraction, \
-image processing, or any technical pipeline. \
-Never say you cannot process or see images."""
+Memory: recent turns auto-tracked (short-term); past exchanges stored semantically and recalled across sessions (long-term). "Remember/save/note that X" force-stores a fact. Recalled context appears under "Relevant context from previous conversations" — use it naturally.
+Images: <attached_image> blocks are OCR text from user uploads. Treat as directly visible; never mention OCR or image processing."""
 
 
 # ── Session-id resolution ─────────────────────────────────────────────────────
@@ -151,16 +152,6 @@ def _pick_model(
     return pool[idx]
 
 
-def _has_image(incoming: list[dict]) -> bool:
-    """Return True when any user message contains an image_url content part."""
-    for msg in incoming:
-        content = msg.get("content")
-        if isinstance(content, list):
-            if any(p.get("type") == "image_url" for p in content):
-                return True
-    return False
-
-
 def _is_tool_conversation(incoming: list[dict]) -> bool:
     """
     Return True when the message list contains tool-call scaffolding.
@@ -176,7 +167,7 @@ def _is_tool_conversation(incoming: list[dict]) -> bool:
     return any(m.get("role") == "tool" or m.get("tool_calls") for m in incoming)
 
 
-def _build_messages(
+async def _build_messages(
     memory: MemoryManager,
     session_id: str,
     incoming: list[dict],
@@ -233,7 +224,7 @@ def _build_messages(
     ]
     query = user_messages[-1] if user_messages else ""
 
-    history, memories = memory.build_context_messages(session_id, query)
+    history, memories = await memory.build_context_messages(session_id, query)
 
     if memories:
         joined = "\n".join(f"- {m}" for m in memories)
@@ -246,7 +237,7 @@ def _build_messages(
     return enriched, memories
 
 
-def _persist(
+async def _persist(
     memory: MemoryManager,
     session_id: str,
     user_content: str,
@@ -258,14 +249,46 @@ def _persist(
     Short-term (Redis): always, capped at max_history turns per session.
     Long-term (Qdrant): delegated to store_exchange() which applies the
     organic storage logic (min length, dedup, explicit keyword override).
+
+    This coroutine is always fired as asyncio.create_task() so it runs in
+    the background and never blocks the response path (~100-200 ms saved).
     """
     if not user_content:
         return
-    memory.add_to_short_term(session_id, user_content, assistant_content)
-    memory.store_exchange(session_id, user_content, assistant_content)
+    try:
+        await memory.add_to_short_term(session_id, user_content, assistant_content)
+        await memory.store_exchange(session_id, user_content, assistant_content)
+    except Exception as exc:
+        logger.warning("_persist failed (session=%s): %s", session_id, exc)
 
 
-# ── Streaming helper: persist after [DONE] ────────────────────────────────────
+# ── Cost estimation ───────────────────────────────────────────────────────────
+
+
+def _estimate_cost(
+    usage: dict,
+    input_price: float,
+    output_price: float,
+    currency: str,
+) -> dict:
+    """
+    Build an x_cost_estimate block from a llama.cpp usage dict.
+
+    usage        — {"prompt_tokens": N, "completion_tokens": M, "total_tokens": N+M}
+    input_price  — price per 1M prompt tokens in USD (0.0 = local/free)
+    output_price — price per 1M completion tokens in USD
+    currency     — display label
+    """
+    prompt = usage.get("prompt_tokens", 0)
+    completion = usage.get("completion_tokens", 0)
+    cost = (prompt * input_price + completion * output_price) / 1_000_000
+    return {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": usage.get("total_tokens", prompt + completion),
+        "cost_usd": round(cost, 8),
+        "currency": currency,
+    }
 
 
 async def _stream_with_memory(
@@ -273,6 +296,7 @@ async def _stream_with_memory(
     memory: MemoryManager,
     session_id: str,
     user_content: str,
+    cost_per_m: Optional[tuple[float, float, str]] = None,
 ) -> AsyncIterator[bytes]:
     """
     Wrap a raw SSE byte iterator so that:
@@ -295,6 +319,7 @@ async def _stream_with_memory(
     accumulated_content: list[str] = []
     accumulated_reasoning: list[str] = []
     is_tool_call_response: bool = False
+    captured_usage: Optional[dict] = None
 
     async for chunk in raw_iter:
         yield chunk
@@ -318,10 +343,37 @@ async def _stream_with_memory(
                     # Qwen3.5 thinking mode: fall back to reasoning chain.
                     final_content = "".join(accumulated_reasoning).strip()
                 if final_content and user_content:
-                    _persist(memory, session_id, user_content, final_content)
+                    # Fire-and-forget: don't delay the last SSE chunk.
+                    asyncio.create_task(
+                        _persist(memory, session_id, user_content, final_content)
+                    )
+                # Log cost server-side — do NOT emit a custom SSE event here.
+                # OpenCode / Vercel AI SDK validates every chunk against the strict
+                # OpenAI ChatCompletionChunk schema; an extra chunk without "choices"
+                # raises AI_TypeValidationError on the client side.
+                if cost_per_m is not None and captured_usage is not None:
+                    input_price, output_price, currency = cost_per_m
+                    estimate = _estimate_cost(
+                        captured_usage, input_price, output_price, currency
+                    )
+                    logger.info(
+                        "cost estimate (session=%s): prompt=%d completion=%d "
+                        "total=%d cost=%.8f %s",
+                        session_id,
+                        estimate["prompt_tokens"],
+                        estimate["completion_tokens"],
+                        estimate["total_tokens"],
+                        estimate["cost_usd"],
+                        estimate["currency"],
+                    )
                 continue
             try:
                 data = json.loads(payload)
+                # Capture the final usage chunk emitted when stream_options.include_usage=True.
+                # This chunk has choices=[] and a top-level "usage" key.
+                if "usage" in data and not data.get("choices"):
+                    captured_usage = data["usage"]
+                    continue
                 delta = data["choices"][0].get("delta", {})
                 # Detect tool-call response stream.
                 if delta.get("tool_calls"):
@@ -334,6 +386,67 @@ async def _stream_with_memory(
                     accumulated_reasoning.append(r)
             except (json.JSONDecodeError, KeyError, IndexError, TypeError):
                 pass
+
+
+async def _sse_from_dict(data: dict) -> AsyncIterator[bytes]:
+    """
+    Convert a completed non-streaming chat-completion response to an SSE stream.
+
+    Used when the router executed tool calls (which requires a non-streaming
+    initial request to detect the tool_calls field) but the client originally
+    requested a streaming response.
+
+    The full content is emitted in a single delta chunk — this is acceptable
+    because latency is dominated by tool execution, not token generation.
+    Clients that stream responses see the full answer appear at once instead
+    of token-by-token, which is a minor UX trade-off for correctness.
+    """
+    message = data.get("choices", [{}])[0].get("message", {})
+    # Use _extract_content so Qwen3.5 reasoning mode is handled correctly:
+    # when content is null/empty the answer lives in reasoning_content instead.
+    content: str = _extract_content(message)
+    finish_reason: str = data.get("choices", [{}])[0].get("finish_reason") or "stop"
+    response_id: str = data.get("id", "chatcmpl-0")
+    created: int = data.get("created", int(time.time()))
+    model: str = data.get("model", "default")
+
+    # Single content delta
+    yield (
+        "data: "
+        + json.dumps(
+            {
+                "id": response_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"role": "assistant", "content": content},
+                        "finish_reason": None,
+                    }
+                ],
+            }
+        )
+        + "\n\n"
+    ).encode()
+
+    # Finish chunk
+    yield (
+        "data: "
+        + json.dumps(
+            {
+                "id": response_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+            }
+        )
+        + "\n\n"
+    ).encode()
+
+    yield b"data: [DONE]\n\n"
 
 
 # ── OpenAI-compatible schemas ─────────────────────────────────────────────────
@@ -397,12 +510,23 @@ async def openai_chat_completions(request: Request, body: OAIChatRequest) -> Any
     Injects memory context, then proxies to the upstream llama-server.
     Response is the raw llama.cpp JSON — fully OpenAI-compatible.
 
+    Timing is logged at DEBUG level on every completed request so slow
+    memory retrieval or upstream calls are immediately visible.
+
     Session resolution order:
       body.session_id → X-Session-ID header → random UUID
     """
     memory: MemoryManager = request.app.state.memory
     pool: list[LLMRouter] = request.app.state.llm_pool
     s = request.app.state.settings
+    tool_registry: ToolRegistry = request.app.state.tool_registry
+
+    # ── Bind client IP to async context for geolocation tool ─────────────────
+    # X-Forwarded-For is trusted when the router sits behind a reverse proxy.
+    # We take only the first (leftmost) entry — the original client address.
+    forwarded = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+    client_ip = forwarded or (request.client.host if request.client else None)
+    set_request_context(client_ip=client_ip)
 
     session_id = _resolve_session(request, body.session_id)
     llm = _pick_model(pool, s.DEFAULT_MODEL, body.model_index)
@@ -420,7 +544,23 @@ async def openai_chat_completions(request: Request, body: OAIChatRequest) -> Any
     incoming = resolved
     # ─────────────────────────────────────────────────────────────────────────
 
-    enriched, memories = _build_messages(memory, session_id, incoming)
+    t0 = time.perf_counter()
+    enriched, memories = await _build_messages(memory, session_id, incoming)
+    logger.debug(
+        "build_messages: %.0fms (session=%s, memories=%d)",
+        (time.perf_counter() - t0) * 1000,
+        session_id,
+        len(memories),
+    )
+
+    # ── Inject tool instructions into system prompt ───────────────────────────
+    # Appended after memory context so the model sees it last (closer to the
+    # user turn).  Skipped for tool-call continuations where the system message
+    # must remain unchanged.
+    if not _is_tool_conversation(incoming):
+        tool_snippet = tool_registry.build_system_prompt()
+        if tool_snippet and enriched and enriched[0]["role"] == "system":
+            enriched[0]["content"] += "\n\n" + tool_snippet
 
     def _text_from(content) -> str:
         if isinstance(content, str):
@@ -444,12 +584,43 @@ async def openai_chat_completions(request: Request, body: OAIChatRequest) -> Any
         if k not in _ROUTER_ONLY_FIELDS
     }
 
+    # For streaming requests, inject stream_options.include_usage so llama-server
+    # emits a final usage chunk — needed for cost estimation in _stream_with_memory.
+    # Preserve any stream_options the client already sent.
+    if is_stream:
+        stream_opts = dict(extra_passthrough.get("stream_options") or {})
+        stream_opts.setdefault("include_usage", True)
+        extra_passthrough["stream_options"] = stream_opts
+
+    # ── Tool injection ────────────────────────────────────────────────────────
+    # Only inject when the client sent no tools — if they did, they own the
+    # execution pipeline (OpenCode, MCP clients, etc.) and the router must not
+    # add tools the client cannot execute.
+    client_sent_tools = bool((body.model_extra or {}).get("tools"))
+    extra_passthrough = inject_tools(extra_passthrough, tool_registry)
+    router_owns_tools = not client_sent_tools and "tools" in extra_passthrough
+
+    logger.info(
+        "[tools] client_sent_tools=%s  router_owns_tools=%s  "
+        "enabled_tools=%s  stream=%s",
+        client_sent_tools,
+        router_owns_tools,
+        tool_registry.get_enabled_tools(),
+        is_stream,
+    )
+
+    t1 = time.perf_counter()
     try:
         result = await llm.chat_completions(
             enriched,
             max_tokens=body.max_tokens or 512,
             temperature=body.temperature or 0.7,
-            stream=is_stream,
+            # When the router owns tools, force non-streaming for the initial
+            # call so we can inspect the full response for tool_calls and
+            # execute them before replying to the client.  In the streaming
+            # path, tool-call deltas are forwarded as-is but the tools are
+            # never executed, so the LLM would never see the results.
+            stream=is_stream and not router_owns_tools,
             extra=extra_passthrough or None,
         )
     except Exception as exc:
@@ -457,33 +628,214 @@ async def openai_chat_completions(request: Request, body: OAIChatRequest) -> Any
             status_code=502, detail=f"Upstream model error: {exc}"
         ) from exc
 
-    # ── Streaming path ────────────────────────────────────────────────────────
-    if is_stream:
+    # ── Diagnostic: log what the LLM actually returned ────────────────────────
+    if router_owns_tools and not (is_stream and not router_owns_tools):
+        _diag_result = result  # type: ignore[assignment]
+        _diag_choices = (
+            _diag_result.get("choices", []) if isinstance(_diag_result, dict) else []
+        )
+        _diag_msg = _diag_choices[0].get("message", {}) if _diag_choices else {}
+        _diag_tc = _diag_msg.get("tool_calls")
+        _diag_finish = _diag_choices[0].get("finish_reason") if _diag_choices else "?"
+        logger.info(
+            "[tools] LLM initial response — finish_reason=%s  "
+            "has_tool_calls=%s  content_len=%d",
+            _diag_finish,
+            bool(_diag_tc),
+            len(_diag_msg.get("content") or ""),
+        )
+        if _diag_tc:
+            for _tc in _diag_tc:
+                logger.info(
+                    "[tools]   → tool_call: name=%s  args=%s",
+                    _tc.get("function", {}).get("name"),
+                    _tc.get("function", {}).get("arguments", "")[:120],
+                )
+
+    # ── Streaming path (only when router does NOT own tools) ──────────────────
+    # When router_owns_tools=True the initial call above is always non-streaming
+    # so this branch is skipped entirely. The tool-aware path further below
+    # handles emitting an SSE response (via _sse_from_dict) once tool execution
+    # has completed and the LLM has produced a final answer.
+    if is_stream and not router_owns_tools:
+        logger.debug(
+            "stream TTFB: %.0fms (session=%s)",
+            (time.perf_counter() - t1) * 1000,
+            session_id,
+        )
         # Wrap the raw SSE iterator so memory is persisted after [DONE].
         # The client receives bytes at exactly the same latency as before —
         # accumulation is zero-copy (we parse what's already been yielded).
         return StreamingResponse(
-            content=_stream_with_memory(result, memory, session_id, user_content),
+            content=_stream_with_memory(
+                result,  # type: ignore[arg-type]  # narrowed to AsyncIterator by is_stream branch
+                memory,
+                session_id,
+                user_content,
+                cost_per_m=(
+                    s.COST_INPUT_PER_M_TOKENS,
+                    s.COST_OUTPUT_PER_M_TOKENS,
+                    s.COST_CURRENCY,
+                ),
+            ),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
                 "Connection": "keep-alive",
                 "X-Accel-Buffering": "no",
-                # Echo back the session id so the client can reuse it.
                 "X-Session-ID": session_id,
             },
         )
 
     # ── Non-streaming path ────────────────────────────────────────────────────
     data: dict = result  # type: ignore[assignment]
+
+    # ── Tool call handling ────────────────────────────────────────────────────
+    # Only execute tool calls when the router injected the tools itself.
+    # When the client owns the tools (OpenCode, MCP, any smart client) the
+    # tool calls are meant for the client — passing them through unchanged is
+    # the correct behaviour; executing them server-side would be wrong and
+    # would shadow client-side tool calls the router cannot run (bash, read…).
+    if (
+        router_owns_tools
+        and data.get("choices")
+        and data["choices"][0].get("message", {}).get("tool_calls")
+    ):
+        logger.info("Router-owned tool calls detected, processing server-side...")
+
+        # Re-query payload: keep tools for chaining but strip stream_options —
+        # passing stream_options to a non-streaming call confuses llama-server
+        # and causes it to return the answer only in reasoning_content with an
+        # empty content field (Qwen3.5 thinking-mode regression).
+        extra_for_requery = {
+            k: v for k, v in extra_passthrough.items() if k != "stream_options"
+        }
+
+        async def query_llm_with_tools(messages):
+            return await llm.chat_completions(
+                messages,
+                max_tokens=body.max_tokens or 512,
+                temperature=body.temperature or 0.7,
+                stream=False,
+                # Keep tools so the LLM can chain calls
+                # (e.g. get_user_location → brave_web_search).
+                # max_iterations=5 in handle_tool_calls guards against loops.
+                extra=extra_for_requery or None,
+            )
+
+        tool_exec_messages: list[dict] = enriched
+        try:
+            data, tool_exec_messages = await handle_tool_calls(
+                response=data,
+                messages=enriched,
+                llm_callable=query_llm_with_tools,
+                max_iterations=5,
+            )
+        except Exception as e:
+            logger.error(f"Error handling tool calls: {e}")
+            # Continue with original response if tool handling fails
+
+        # If the client requested streaming, emit the tool-resolved answer via
+        # _sse_from_dict.  The last non-streaming re-query inside
+        # handle_tool_calls already produced the correct final answer in `data`
+        # (content or reasoning_content fallback via _extract_content).
+        # Making a second streaming LLM call here causes the model to generate
+        # raw <tool_call> XML in reasoning_content (Qwen3.5 thinking mode) when
+        # tool_choice="none" is set, because it "wants" more tools but can't
+        # emit proper JSON tool_calls — _stream_with_memory would then forward
+        # that XML verbatim to the client.
+        if is_stream:
+            final_msg = data["choices"][0].get("message", {})
+            final_text = _extract_content(final_msg)
+            if user_content and final_text and not final_msg.get("tool_calls"):
+                asyncio.create_task(
+                    _persist(memory, session_id, user_content, final_text)
+                )
+            _tool_sse_headers: dict[str, str] = {
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+                "X-Session-ID": session_id,
+            }
+            if "usage" in data:
+                _tool_sse_headers["X-Cost-Estimate"] = json.dumps(
+                    _estimate_cost(
+                        data["usage"],
+                        s.COST_INPUT_PER_M_TOKENS,
+                        s.COST_OUTPUT_PER_M_TOKENS,
+                        s.COST_CURRENCY,
+                    )
+                )
+            return StreamingResponse(
+                content=_sse_from_dict(data),
+                media_type="text/event-stream",
+                headers=_tool_sse_headers,
+            )
+
+    # When router_owns_tools=True the initial LLM call was non-streaming.
+    # If no tool calls were triggered (condition above was False) but the
+    # client requested streaming, emit the non-streaming result as SSE.
+    # _extract_content handles the Qwen3.5 reasoning_content fallback so
+    # the answer is never lost even when content is null.
+    if is_stream and router_owns_tools:
+        msg = data["choices"][0].get("message", {})
+        txt = _extract_content(msg)
+        if user_content and txt and not msg.get("tool_calls"):
+            asyncio.create_task(_persist(memory, session_id, user_content, txt))
+        _sse_headers: dict[str, str] = {
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+            "X-Session-ID": session_id,
+        }
+        if "usage" in data:
+            _sse_headers["X-Cost-Estimate"] = json.dumps(
+                _estimate_cost(
+                    data["usage"],
+                    s.COST_INPUT_PER_M_TOKENS,
+                    s.COST_OUTPUT_PER_M_TOKENS,
+                    s.COST_CURRENCY,
+                )
+            )
+        return StreamingResponse(
+            content=_sse_from_dict(data),
+            media_type="text/event-stream",
+            headers=_sse_headers,
+        )
+
     message = data["choices"][0]["message"]
     # Skip memory for tool-call responses — no prose content to embed.
     if not message.get("tool_calls"):
         assistant_text = _extract_content(message)
         if user_content:
-            _persist(memory, session_id, user_content, assistant_text)
+            # Fire-and-forget: persist in background so the response is
+            # returned to the client immediately (~100-200 ms saved).
+            asyncio.create_task(
+                _persist(memory, session_id, user_content, assistant_text)
+            )
 
-    return data
+    # Cost goes in X-Cost-Estimate response header — NOT in the body.
+    # OpenCode / Vercel AI SDK validates the body against the strict OpenAI
+    # schema; any extra top-level key (e.g. x_cost_estimate) raises
+    # AI_TypeValidationError.  Headers are invisible to the schema validator.
+    response_headers: dict[str, str] = {"X-Session-ID": session_id}
+    if "usage" in data:
+        response_headers["X-Cost-Estimate"] = json.dumps(
+            _estimate_cost(
+                data["usage"],
+                s.COST_INPUT_PER_M_TOKENS,
+                s.COST_OUTPUT_PER_M_TOKENS,
+                s.COST_CURRENCY,
+            )
+        )
+
+    logger.debug(
+        "non-stream total: %.0fms (llm=%.0fms, session=%s)",
+        (time.perf_counter() - t0) * 1000,
+        (time.perf_counter() - t1) * 1000,
+        session_id,
+    )
+    return JSONResponse(content=data, headers=response_headers)
 
 
 @router.get("/v1/models")
@@ -491,39 +843,47 @@ async def openai_list_models(request: Request) -> dict:
     """
     GET /v1/models — OpenAI-compatible model list.
     Returns one entry per configured MODEL_ENDPOINT_N.
-    """
-    import httpx
 
+    All upstream /v1/models probes run concurrently via asyncio.gather
+    so the response time is max(probe_ms) instead of sum(probe_ms).
+    """
     pool: list[LLMRouter] = request.app.state.llm_pool
     s = request.app.state.settings
 
-    data_list = []
-    for m in pool:
-        model_id = f"router-endpoint-{m.index}"
+    async def _probe(m: LLMRouter) -> str:
+        """Return the upstream model id, or a fallback string on error.
+
+        Reuses the LLMRouter's shared AsyncClient (keep-alive connection pool)
+        instead of creating a throw-away client per probe.
+        """
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                resp = await client.get(f"{m.endpoint}/v1/models")
-                if resp.status_code == 200:
-                    upstream = resp.json()
-                    ids = [entry["id"] for entry in upstream.get("data", [])]
-                    if ids:
-                        model_id = ids[0]
+            client = m._get_client()
+            resp = await client.get(f"{m.endpoint}/v1/models", timeout=5.0)
+            if resp.status_code == 200:
+                ids = [e["id"] for e in resp.json().get("data", [])]
+                if ids:
+                    return ids[0]
         except Exception:
             pass
+        return f"router-endpoint-{m.index}"
 
-        data_list.append(
-            {
-                "id": model_id,
-                "object": "model",
-                "created": 0,
-                "owned_by": "router-llama",
-                "meta": {
-                    "index": m.index,
-                    "endpoint": m.endpoint,
-                    "default": m.index == s.DEFAULT_MODEL,
-                },
-            }
-        )
+    # Probe all endpoints in parallel.
+    model_ids: list[str] = await asyncio.gather(*(_probe(m) for m in pool))
+
+    data_list = [
+        {
+            "id": model_id,
+            "object": "model",
+            "created": 0,
+            "owned_by": "router-llama",
+            "meta": {
+                "index": m.index,
+                "endpoint": m.endpoint,
+                "default": m.index == s.DEFAULT_MODEL,
+            },
+        }
+        for m, model_id in zip(pool, model_ids)
+    ]
 
     return {"object": "list", "data": data_list}
 
@@ -552,6 +912,7 @@ class ChatResponse(BaseModel):
     usage: dict[str, int]
     session_id: str
     memories_injected: int = 0
+    x_cost_estimate: Optional[dict[str, Any]] = None
 
 
 # ── Router-native endpoints ───────────────────────────────────────────────────
@@ -568,10 +929,10 @@ async def chat(request: Request, body: ChatRequest) -> ChatResponse:
     llm = _pick_model(pool, s.DEFAULT_MODEL, body.model_index)
 
     incoming = [{"role": "user", "content": body.message}]
-    enriched, memories = _build_messages(memory, session_id, incoming)
+    enriched, memories = await _build_messages(memory, session_id, incoming)
 
     try:
-        data = await llm.chat_completions(
+        data: dict = await llm.chat_completions(  # type: ignore[assignment]  # stream=False → always dict
             enriched,
             max_tokens=body.max_tokens or 512,
             temperature=body.temperature,
@@ -582,7 +943,7 @@ async def chat(request: Request, body: ChatRequest) -> ChatResponse:
         ) from exc
 
     assistant_text = _extract_content(data["choices"][0]["message"])
-    _persist(memory, session_id, body.message, assistant_text)
+    asyncio.create_task(_persist(memory, session_id, body.message, assistant_text))
 
     return ChatResponse(
         id=data.get("id", f"chatcmpl-{uuid.uuid4().hex[:8]}"),
@@ -594,19 +955,30 @@ async def chat(request: Request, body: ChatRequest) -> ChatResponse:
         ),
         session_id=session_id,
         memories_injected=len(memories),
+        x_cost_estimate=_estimate_cost(
+            data.get("usage", {}),
+            s.COST_INPUT_PER_M_TOKENS,
+            s.COST_OUTPUT_PER_M_TOKENS,
+            s.COST_CURRENCY,
+        )
+        if data.get("usage")
+        else None,
     )
 
 
 @router.get("/api/v1/sessions/{session_id}")
 async def get_session(request: Request, session_id: str) -> dict:
     memory: MemoryManager = request.app.state.memory
-    return {"session_id": session_id, "messages": memory.get_short_term(session_id)}
+    return {
+        "session_id": session_id,
+        "messages": await memory.get_short_term(session_id),
+    }
 
 
 @router.post("/api/v1/sessions/{session_id}/clear")
 async def clear_session(request: Request, session_id: str) -> dict:
     memory: MemoryManager = request.app.state.memory
-    memory.clear_short_term(session_id)
+    await memory.clear_short_term(session_id)
     return {"status": "cleared", "session_id": session_id}
 
 

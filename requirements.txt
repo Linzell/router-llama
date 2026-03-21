@@ -1,28 +1,56 @@
-fastapi
-uvicorn[standard]
-python-multipart
-langchain
-langchain-community
-langchain-huggingface
-langchain-qdrant
-redis
-qdrant-client
-pydantic
-pydantic-settings
-python-dotenv
-# NumPy must stay below 2.0 — PaddlePaddle 2.6.x was compiled against the
-# NumPy 1.x C API.  NumPy 2.0 changed that API in a breaking way, causing
-# a segfault when PaddlePaddle loads its C extension at model-init time.
+# ── Web framework ─────────────────────────────────────────────────────────────
+# fastapi 0.115+ ships the unified lifespan / dependency injection used here.
+fastapi>=0.115.0,<1.0.0
+uvicorn[standard]>=0.30.0,<1.0.0
+python-multipart>=0.0.18,<1.0.0
+
+# ── LangChain ecosystem ───────────────────────────────────────────────────────
+# Pin to 0.3.x — the 0.1→0.3 migration removed langchain.docstore which is
+# why we also stay on paddleocr 2.x (see PaddleOCR section below).
+langchain>=0.3.0,<0.4.0
+langchain-community>=0.3.0,<0.4.0
+langchain-huggingface>=0.1.0,<0.2.0
+langchain-qdrant>=0.2.0,<0.3.0
+
+# ── Datastores ────────────────────────────────────────────────────────────────
+redis>=5.0.0,<6.0.0
+qdrant-client>=1.17.0,<2.0.0
+
+# ── Validation / settings ─────────────────────────────────────────────────────
+pydantic>=2.7.0,<3.0.0
+pydantic-settings>=2.3.0,<3.0.0
+python-dotenv>=1.0.0,<2.0.0
+
+# ── Timezone support ──────────────────────────────────────────────────────────
+# pytz is used by the datetime tools for timezone-aware time conversions
+pytz>=2024.1
+
+# ── NumPy — HARD CAP at <2.0 ──────────────────────────────────────────────────
+# PaddlePaddle 2.6.x was compiled against the NumPy 1.x C API.
+# NumPy 2.0 changed that API in a breaking way, causing a segfault when
+# PaddlePaddle loads its C extension at model-init time.
 # DO NOT remove this pin or upgrade numpy to 2.x without first rebuilding
 # PaddlePaddle from source against numpy 2.x.
-numpy<2.0
-httpx
-transformers
-torch
-sentence-transformers
+numpy>=1.24.0,<2.0.0
 
-# Image decoding for OCR — used by utils/ocr.py (OcrProcessor.extract_from_bytes)
-Pillow
+# ── HTTP client ───────────────────────────────────────────────────────────────
+httpx>=0.27.0,<1.0.0
+
+# ── ML / embeddings ───────────────────────────────────────────────────────────
+transformers>=4.40.0,<5.0.0
+torch>=2.2.0,<3.0.0
+sentence-transformers>=3.0.0,<4.0.0
+
+# ── Reranker ──────────────────────────────────────────────────────────────────
+# FlashRank: lightweight ONNX-based cross-encoder reranker.
+# Uses quantized ms-marco models (~4–33 MB) that run in ~2–5 ms on CPU,
+# making it suitable for low-latency reranking of Qdrant retrieval candidates.
+flashrank>=0.2.0,<0.3.0
+
+# ── Image decoding ────────────────────────────────────────────────────────────
+# Pillow is used by utils/ocr.py (OcrProcessor.extract_from_bytes) to decode
+# image bytes before passing them to PaddleOCR as a numpy array.
+Pillow>=10.0.0,<12.0.0
 
 # ── PaddleOCR / PaddlePaddle ──────────────────────────────────────────────────
 # paddlepaddle (CPU) and paddleocr are NOT listed here because paddlepaddle

@@ -29,7 +29,7 @@
 #   docker build --build-arg MEMORY_EMBEDDING_MODEL=sentence-transformers/all-MiniLM-L6-v2 .
 # ─────────────────────────────────────────────────────────────────────────────
 
-FROM python:3.11-slim-bookworm AS base
+FROM python:3.11-slim-bookworm
 
 # System deps:
 #   curl          — healthcheck CMD
@@ -104,6 +104,7 @@ RUN pip install --no-cache-dir "paddleocr==2.7.3" \
 ARG MEMORY_EMBEDDING_MODEL=sentence-transformers/all-MiniLM-L6-v2
 ARG OCR_LANG=en
 ARG PRELOAD_OCR_MODELS=true
+# NOTE: these three ARGs are the single source of truth — do not re-declare below.
 
 # ── Pre-downloaded HuggingFace model cache (optional but recommended) ──────────
 # Run `python scripts/pull_model.py` on the host first to populate model_cache/.
@@ -120,16 +121,23 @@ COPY model_cache/ /root/.cache/huggingface/hub/
 # If paddle_model_cache/ is empty (first build or CI), the download runs as usual.
 COPY paddle_model_cache/ /root/.paddleocr/
 
+# Comments are not allowed inside a multi-line ENV instruction — Docker would
+# try to parse them as key=value pairs and fail.  Keep all explanations here,
+# above the ENV block.
+#
+#   TOKENIZERS_PARALLELISM=false  — suppresses the HuggingFace tokenizers
+#                                   parallelism warning in a single-process container
+#   PYTHONUNBUFFERED=1            — keeps Python output unbuffered so logs appear
+#                                   immediately in `docker logs`
+#   HF_HOME                       — predictable HuggingFace cache location inside the image
+#   PADDLE_HOME                   — PaddleOCR model cache; baked in when
+#                                   PRELOAD_OCR_MODELS=true so cold-start downloads
+#                                   never happen in production
 ENV MEMORY_EMBEDDING_MODEL=${MEMORY_EMBEDDING_MODEL} \
     OCR_LANG=${OCR_LANG} \
-    # Prevent tokenizers parallelism warning in a single-process container
     TOKENIZERS_PARALLELISM=false \
-    # Keep Python output unbuffered so logs appear immediately in docker logs
     PYTHONUNBUFFERED=1 \
-    # Store HF cache in a predictable location inside the image
     HF_HOME=/root/.cache/huggingface \
-    # PaddleOCR stores downloaded models here; baked into the image when
-    # PRELOAD_OCR_MODELS=true so cold-start downloads never happen in prod.
     PADDLE_HOME=/root/.paddleocr
 
 RUN python - << 'PYEOF'
@@ -231,8 +239,7 @@ PYEOF
 #   Recognition model: ~11 MB  (per language)
 #   Angle classifier : ~1 MB
 # ─────────────────────────────────────────────────────────────────────────────
-ARG PRELOAD_OCR_MODELS=true
-ARG OCR_LANG=en
+# PRELOAD_OCR_MODELS and OCR_LANG are already declared above — no re-declaration needed.
 
 # ── Write the OCR pre-warm helper to a temp script ────────────────────────────
 # Kept in a separate RUN so the heredoc doesn't interact with the shell

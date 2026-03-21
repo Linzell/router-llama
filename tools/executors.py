@@ -1,0 +1,764 @@
+"""
+router-llama / tools/executors.py
+
+Tool executor functions — one async function per tool.
+Each executor accepts only the args declared in definitions.py,
+returns a plain dict, and never raises (errors → {"success": false}).
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import os
+import uuid as _uuid
+from datetime import datetime, timedelta
+from typing import Any, Optional
+
+import httpx
+import pytz
+
+logger = logging.getLogger(__name__)
+
+
+# ── Date / Time ───────────────────────────────────────────────────────────────
+
+
+async def get_current_datetime(timezone: str = "UTC") -> dict[str, Any]:
+    try:
+        utc_now = datetime.now(pytz.UTC)
+        try:
+            tz = pytz.timezone(timezone)
+        except pytz.UnknownTimeZoneError:
+            return {"success": False, "error": f"Unknown timezone: {timezone!r}"}
+        local = utc_now.astimezone(tz)
+        return {
+            "success": True,
+            "timezone": timezone,
+            "datetime": local.isoformat(),
+            "date": local.strftime("%Y-%m-%d"),
+            "time": local.strftime("%H:%M:%S"),
+            "day_of_week": local.strftime("%A"),
+        }
+    except Exception as exc:
+        logger.error("get_current_datetime: %s", exc)
+        return {"success": False, "error": str(exc)}
+
+
+# ── Web Search ────────────────────────────────────────────────────────────────
+
+
+async def brave_web_search(query: str, count: int = 5) -> dict[str, Any]:
+    api_key = os.getenv("BRAVE_API_KEY", "").strip()
+    if not api_key:
+        return {"success": False, "error": "BRAVE_API_KEY not set.", "query": query}
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.get(
+                "https://api.search.brave.com/res/v1/web/search",
+                headers={"Accept": "application/json", "X-Subscription-Token": api_key},
+                params={"q": query, "count": min(count, 20)},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        results = [
+            {
+                "title": r.get("title", ""),
+                "url": r.get("url", ""),
+                "description": r.get("description", ""),
+            }
+            for r in data.get("web", {}).get("results", [])[:count]
+        ]
+        return {"success": True, "query": query, "results": results}
+    except httpx.HTTPError as exc:
+        logger.error("brave_web_search HTTP: %s", exc)
+        return {"success": False, "error": str(exc), "query": query}
+    except Exception as exc:
+        logger.error("brave_web_search: %s", exc)
+        return {"success": False, "error": str(exc), "query": query}
+
+
+async def brave_news_search(
+    query: str, count: int = 5, freshness: str = "pd"
+) -> dict[str, Any]:
+    api_key = os.getenv("BRAVE_API_KEY", "").strip()
+    if not api_key:
+        return {"success": False, "error": "BRAVE_API_KEY not set.", "query": query}
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.get(
+                "https://api.search.brave.com/res/v1/news/search",
+                headers={"Accept": "application/json", "X-Subscription-Token": api_key},
+                params={"q": query, "count": min(count, 20), "freshness": freshness},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        results = [
+            {
+                "title": r.get("title", ""),
+                "url": r.get("url", ""),
+                "description": r.get("description", ""),
+                "age": r.get("age", ""),
+                "source": r.get("meta_url", {}).get("hostname", ""),
+            }
+            for r in data.get("results", [])[:count]
+        ]
+        return {
+            "success": True,
+            "query": query,
+            "freshness": freshness,
+            "results": results,
+        }
+    except httpx.HTTPError as exc:
+        logger.error("brave_news_search HTTP: %s", exc)
+        return {"success": False, "error": str(exc), "query": query}
+    except Exception as exc:
+        logger.error("brave_news_search: %s", exc)
+        return {"success": False, "error": str(exc), "query": query}
+
+
+# ── Calculator ────────────────────────────────────────────────────────────────
+
+
+async def calculator(expression: str) -> dict[str, Any]:
+    _SAFE = {
+        "__builtins__": {},
+        "abs": abs,
+        "round": round,
+        "min": min,
+        "max": max,
+        "sqrt": math.sqrt,
+        "pow": pow,
+        "exp": math.exp,
+        "log": math.log,
+        "log10": math.log10,
+        "sin": math.sin,
+        "cos": math.cos,
+        "tan": math.tan,
+        "asin": math.asin,
+        "acos": math.acos,
+        "atan": math.atan,
+        "floor": math.floor,
+        "ceil": math.ceil,
+        "pi": math.pi,
+        "e": math.e,
+    }
+    try:
+        result = eval(expression, _SAFE, {})
+        return {"success": True, "result": result}
+    except Exception as exc:
+        logger.error("calculator: %s", exc)
+        return {"success": False, "error": str(exc), "expression": expression}
+
+
+# ── Geolocation ───────────────────────────────────────────────────────────────
+#
+# Providers (both free, no account, no API key ever):
+#   1. ipwho.is    — primary,  HTTPS, no registration
+#   2. ip-api.com  — fallback, HTTP only free tier, running since 2012,
+#                    "We will never require an API key or registration"
+
+_PRIVATE_PREFIXES = (
+    "10.",
+    "172.16.",
+    "172.17.",
+    "172.18.",
+    "172.19.",
+    "172.20.",
+    "172.21.",
+    "172.22.",
+    "172.23.",
+    "172.24.",
+    "172.25.",
+    "172.26.",
+    "172.27.",
+    "172.28.",
+    "172.29.",
+    "172.30.",
+    "172.31.",
+    "192.168.",
+    "127.",
+    "::1",
+    "fc",
+    "fd",
+)
+
+
+def _is_private_ip(ip: str) -> bool:
+    return any(ip.startswith(p) for p in _PRIVATE_PREFIXES)
+
+
+def _parse_ipwhois(data: dict[str, Any], ip: str) -> dict[str, Any]:
+    """Normalise an ipwho.is response into the standard result shape."""
+    # ipwho.is signals failure with {"success": false, "message": "..."}
+    if not data.get("success", True):
+        return {
+            "success": False,
+            "error": data.get("message", "Geolocation lookup failed."),
+            "ip": ip,
+        }
+    tz = data.get("timezone") or {}
+    return {
+        "success": True,
+        "ip": ip,
+        "city": data.get("city") or "",
+        "region": data.get("region") or "",
+        "country": data.get("country") or "",
+        "country_code": data.get("country_code") or "",
+        "latitude": data.get("latitude"),
+        "longitude": data.get("longitude"),
+        "timezone": tz.get("id") or "" if isinstance(tz, dict) else str(tz),
+    }
+
+
+def _parse_ipapi(data: dict[str, Any], ip: str) -> dict[str, Any]:
+    """Normalise an ip-api.com response into the standard result shape."""
+    if data.get("status") != "success":
+        return {
+            "success": False,
+            "error": data.get("message", "Geolocation lookup failed."),
+            "ip": ip,
+        }
+    return {
+        "success": True,
+        "ip": ip,
+        "city": data.get("city") or "",
+        "region": data.get("regionName") or "",
+        "country": data.get("country") or "",
+        "country_code": data.get("countryCode") or "",
+        "latitude": data.get("lat"),
+        "longitude": data.get("lon"),
+        "timezone": data.get("timezone") or "",
+    }
+
+
+async def get_user_location(
+    ip: Optional[str] = None, fallback_city: Optional[str] = None
+) -> dict[str, Any]:
+    from .context import get_client_ip
+
+    target = (ip or get_client_ip() or "").strip()
+
+    if not target:
+        return {
+            "success": False,
+            "error": "No IP address available. Ask the user to share their location.",
+        }
+
+    # If IP is local/private, use fallback city (default to Lyon)
+    if _is_private_ip(target):
+        city = fallback_city or "Lyon"
+        return {
+            "success": True,
+            "ip": target,
+            "note": f"Local IP detected, using fallback city: {city}",
+            "fallback_city": city,
+            # Lyon 113 rue des Charmettes 69006
+            "latitude": 45.7656075,
+            "longitude": 4.8672104,
+            "city": city,
+            "region": "Auvergne-Rhône-Alpes",
+            "country": "France",
+            "country_code": "FR",
+            "timezone": "Europe/Paris",
+        }
+
+    providers = [
+        # (url, parser, label)
+        (f"https://ipwho.is/{target}", _parse_ipwhois, "ipwho.is"),
+        (f"http://ip-api.com/json/{target}", _parse_ipapi, "ip-api.com"),
+    ]
+
+    last_error = "All geolocation providers failed."
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        for url, parser, label in providers:
+            try:
+                resp = await client.get(url, headers={"User-Agent": "router-llama/1.0"})
+                resp.raise_for_status()
+                result = parser(resp.json(), target)
+                if result["success"]:
+                    logger.debug("get_user_location: %s ok for %s", label, target)
+                    return result
+                # Provider returned a logical error (bad IP, etc.) — no point
+                # trying the fallback for the same bad input.
+                return result
+            except httpx.HTTPStatusError as exc:
+                last_error = f"{label} HTTP {exc.response.status_code}"
+                logger.warning(
+                    "get_user_location: %s — trying next provider", last_error
+                )
+            except httpx.ConnectError:
+                last_error = f"{label} unreachable"
+                logger.warning(
+                    "get_user_location: %s — trying next provider", last_error
+                )
+            except Exception as exc:
+                last_error = f"{label}: {exc}"
+                logger.warning(
+                    "get_user_location: %s — trying next provider", last_error
+                )
+
+    logger.error("get_user_location: all providers failed for %s", target)
+    return {"success": False, "error": last_error}
+
+
+# ── Utilities ─────────────────────────────────────────────────────────────────
+
+
+async def generate_uuid() -> dict[str, Any]:
+    try:
+        return {"success": True, "uuid": str(_uuid.uuid4())}
+    except Exception as exc:
+        logger.error("generate_uuid: %s", exc)
+        return {"success": False, "error": str(exc)}
+
+
+# ── Weather ───────────────────────────────────────────────────────────────────
+
+async def get_weather(
+    latitude: float,
+    longitude: float,
+    city: Optional[str] = None,
+    timezone: Optional[str] = None,
+    variables: str = "current_weather",
+) -> dict[str, Any]:
+    """
+    Get weather data from Open-Meteo (free, no API key required).
+    See: https://open-meteo.com/docs
+    """
+    if city and (latitude is None or longitude is None):
+        return {
+            "success": False,
+            "error": "Must provide latitude and longitude (or use geocoding service).",
+        }
+
+    lat = latitude
+    lon = longitude
+    tz = timezone or "auto"
+
+    # Validate coordinates
+    if not (-90 <= lat <= 90):
+        return {"success": False, "error": f"Latitude must be between -90 and 90, got {lat}"}
+    if not (-180 <= lon <= 180):
+        return {"success": False, "error": f"Longitude must be between -180 and 180, got {lon}"}
+
+    params = {
+        "latitude": lat,
+        "longitude": lon,
+        "current_weather": "true",
+        "timezone": tz,
+    }
+
+    if variables != "current_weather":
+        params["current"] = variables
+        params["current_weather"] = "true"
+
+    url = "https://api.open-meteo.com/v1/forecast"
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.get(url, params=params)
+            resp.raise_for_status()
+            data = resp.json()
+        current = data.get("current_weather", {})
+        current_weather = {
+            "time": current.get("time", ""),
+            "temperature": current.get("temperature_2m"),
+            "windspeed": current.get("windspeed_10m"),
+            "winddirection": current.get("winddirection_10m"),
+            "precipitation": current.get("precipitation"),
+        }
+
+        # Additional data if requested
+        additional = {}
+        if "current" in data:
+            additional = {
+                "temperature_2m": data["current"].get("temperature_2m"),
+                "relative_humidity_2m": data["current"].get("relative_humidity_2m"),
+                "weather_code": data["current"].get("weather_code"),
+                "sunrise": data["current"].get("sunrise"),
+                "sunset": data["current"].get("sunset"),
+            }
+
+        return {
+            "success": True,
+            "location": {"latitude": lat, "longitude": lon},
+            "timezone": tz,
+            "current_weather": current_weather,
+            **additional,
+        }
+    except httpx.HTTPError as exc:
+        logger.error("get_weather HTTP: %s", exc)
+        return {"success": False, "error": str(exc), "latitude": lat, "longitude": lon}
+    except Exception as exc:
+        logger.error("get_weather: %s", exc)
+        return {"success": False, "error": str(exc), "latitude": lat, "longitude": lon}
+
+
+# ── Currency Conversion ────────────────────────────────────────────────────────
+
+async def convert_currency(
+    amount: float, from_currency: str, to_currency: str
+) -> dict[str, Any]:
+    """
+    Convert currency using exchangerate-api.com (free, no API key required).
+    """
+    url = f"https://open.er-api.com/v6/latest/{from_currency.upper()}"
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.get(url)
+            resp.raise_for_status()
+            data = resp.json()
+        rates = data.get("rates", {})
+        if to_currency.upper() not in rates:
+            return {
+                "success": False,
+                "error": f"Currency {to_currency} not found in exchange rates",
+            }
+        rate = rates[to_currency.upper()]
+        result = amount * rate
+        return {
+            "success": True,
+            "from": {"amount": amount, "currency": from_currency.upper()},
+            "to": {"amount": round(result, 2), "currency": to_currency.upper()},
+            "rate": rate,
+            "timestamp": data.get("time_last_update_utc", ""),
+        }
+    except httpx.HTTPError as exc:
+        logger.error("convert_currency HTTP: %s", exc)
+        return {"success": False, "error": str(exc)}
+    except Exception as exc:
+        logger.error("convert_currency: %s", exc)
+        return {"success": False, "error": str(exc)}
+
+
+# ── Unit Conversion ───────────────────────────────────────────────────────────
+
+async def convert_units(value: float, from_unit: str, to_unit: str) -> dict[str, Any]:
+    """
+    Convert between units of measurement.
+    Supported: length, weight, temperature, volume, area, speed, time.
+    """
+    from_unit = from_unit.lower().strip()
+    to_unit = to_unit.lower().strip()
+
+    # Length conversions (to meters)
+    length_to_meters = {
+        "meter": 1, "meters": 1, "m": 1,
+        "kilometer": 1000, "kilometers": 1000, "km": 1000,
+        "centimeter": 0.01, "centimeters": 0.01, "cm": 0.01,
+        "millimeter": 0.001, "millimeters": 0.001, "mm": 0.001,
+        "mile": 1609.344, "miles": 1609.344, "mi": 1609.344,
+        "yard": 0.9144, "yards": 0.9144, "yd": 0.9144,
+        "foot": 0.3048, "feet": 0.3048, "ft": 0.3048,
+        "inch": 0.0254, "inches": 0.0254, "in": 0.0254,
+        "nautical mile": 1852, "nautical miles": 1852, "nm": 1852,
+    }
+
+    # Weight conversions (to kilograms)
+    weight_to_kg = {
+        "kilogram": 1, "kilograms": 1, "kg": 1,
+        "gram": 0.001, "grams": 1, "g": 0.001,
+        "milligram": 0.000001, "milligrams": 0.000001, "mg": 0.000001,
+        "pound": 0.453592, "pounds": 0.453592, "lb": 0.453592, "lbs": 0.453592,
+        "ounce": 0.0283495, "ounces": 0.0283495, "oz": 0.0283495,
+        "ton": 1000, "tons": 1000, "metric ton": 1000, "metric tons": 1000,
+    }
+
+    # Volume conversions (to liters)
+    volume_to_liters = {
+        "liter": 1, "liters": 1, "l": 1,
+        "milliliter": 0.001, "milliliters": 0.001, "ml": 0.001,
+        "gallon": 3.78541, "gallons": 3.78541, "gal": 3.78541,
+        "quart": 0.946353, "quarts": 0.946353,
+        "pint": 0.473176, "pints": 0.473176, "pt": 0.473176,
+        "cup": 0.236588, "cups": 0.236588,
+        "fluid ounce": 0.0295735, "fluid ounces": 0.0295735, "fl oz": 0.0295735,
+    }
+
+    # Temperature conversions
+    def celsius_to_fahrenheit(c: float) -> float:
+        return (c * 9/5) + 32
+
+    def fahrenheit_to_celsius(f: float) -> float:
+        return (f - 32) * 5/9
+
+    def celsius_to_kelvin(c: float) -> float:
+        return c + 273.15
+
+    def kelvin_to_celsius(k: float) -> float:
+        return k - 273.15
+
+    # Area conversions (to square meters)
+    area_to_sqm = {
+        "square meter": 1, "square meters": 1, "sqm": 1, "m2": 1,
+        "square kilometer": 1000000, "square kilometers": 1000000, "sqkm": 1e6, "km2": 1e6,
+        "square centimeter": 0.0001, "square centimeters": 0.0001, "sqcm": 0.0001, "cm2": 0.0001,
+        "hectare": 10000, "hectares": 10000, "ha": 10000,
+        "acre": 4046.86, "acres": 4046.86,
+        "square foot": 0.092903, "square feet": 0.092903, "sqft": 0.092903, "ft2": 0.092903,
+        "square inch": 0.00064516, "square inches": 0.00064516, "sqin": 0.00064516, "in2": 0.00064516,
+        "square mile": 2589988.11, "square miles": 2589988.11, "sqmi": 2589988.11, "mi2": 2589988.11,
+    }
+
+    # Speed conversions (to m/s)
+    speed_to_ms = {
+        "m/s": 1, "meter per second": 1,
+        "km/h": 0.277778, "kilometer per hour": 0.277778, "kmh": 0.277778,
+        "mph": 0.44704, "mile per hour": 0.44704,
+        "knot": 0.514444, "knots": 0.514444,
+        "ft/s": 0.3048, "foot per second": 0.3048,
+    }
+
+    try:
+        # Check for temperature special cases
+        temp_units = ["celsius", "fahrenheit", "kelvin", "c", "f", "k"]
+        if from_unit in temp_units and to_unit in temp_units:
+            # Convert to celsius first
+            if from_unit in ["celsius", "c"]:
+                c = value
+            elif from_unit in ["fahrenheit", "f"]:
+                c = fahrenheit_to_celsius(value)
+            else:  # kelvin
+                c = kelvin_to_celsius(value)
+
+            # Convert from celsius to target
+            if to_unit in ["celsius", "c"]:
+                result = c
+            elif to_unit in ["fahrenheit", "f"]:
+                result = celsius_to_fahrenheit(c)
+            else:  # kelvin
+                result = celsius_to_kelvin(c)
+
+            return {
+                "success": True,
+                "from": {"value": value, "unit": from_unit},
+                "to": {"value": round(result, 4), "unit": to_unit},
+                "category": "temperature",
+            }
+
+        # Try length conversion
+        if from_unit in length_to_meters and to_unit in length_to_meters:
+            meters = value * length_to_meters[from_unit]
+            result = meters / length_to_meters[to_unit]
+            return {
+                "success": True,
+                "from": {"value": value, "unit": from_unit},
+                "to": {"value": round(result, 6), "unit": to_unit},
+                "category": "length",
+            }
+
+        # Try weight conversion
+        if from_unit in weight_to_kg and to_unit in weight_to_kg:
+            kg = value * weight_to_kg[from_unit]
+            result = kg / weight_to_kg[to_unit]
+            return {
+                "success": True,
+                "from": {"value": value, "unit": from_unit},
+                "to": {"value": round(result, 6), "unit": to_unit},
+                "category": "weight",
+            }
+
+        # Try volume conversion
+        if from_unit in volume_to_liters and to_unit in volume_to_liters:
+            liters = value * volume_to_liters[from_unit]
+            result = liters / volume_to_liters[to_unit]
+            return {
+                "success": True,
+                "from": {"value": value, "unit": from_unit},
+                "to": {"value": round(result, 6), "unit": to_unit},
+                "category": "volume",
+            }
+
+        # Try area conversion
+        if from_unit in area_to_sqm and to_unit in area_to_sqm:
+            sqm = value * area_to_sqm[from_unit]
+            result = sqm / area_to_sqm[to_unit]
+            return {
+                "success": True,
+                "from": {"value": value, "unit": from_unit},
+                "to": {"value": round(result, 6), "unit": to_unit},
+                "category": "area",
+            }
+
+        # Try speed conversion
+        if from_unit in speed_to_ms and to_unit in speed_to_ms:
+            ms = value * speed_to_ms[from_unit]
+            result = ms / speed_to_ms[to_unit]
+            return {
+                "success": True,
+                "from": {"value": value, "unit": from_unit},
+                "to": {"value": round(result, 6), "unit": to_unit},
+                "category": "speed",
+            }
+
+        return {
+            "success": False,
+            "error": f"Unsupported conversion: {from_unit} to {to_unit}",
+        }
+
+    except Exception as exc:
+        logger.error("convert_units: %s", exc)
+        return {"success": False, "error": str(exc)}
+
+
+# ── Time Zone Conversion ─────────────────────────────────────────────────────
+
+async def convert_timezone(
+    time: str, from_timezone: str, to_timezone: str
+) -> dict[str, Any]:
+    """
+    Convert time from one timezone to another.
+    """
+    try:
+        from_tz = pytz.timezone(from_timezone)
+        to_tz = pytz.timezone(to_timezone)
+    except pytz.UnknownTimeZoneError as exc:
+        return {"success": False, "error": f"Unknown timezone: {exc}"}
+
+    try:
+        # Parse time string
+        if len(time.split()) == 1:  # Only time provided
+            today = datetime.now(pytz.UTC).date()
+            naive_dt = datetime.strptime(time, "%H:%M")
+            dt = datetime.combine(today, naive_dt.time())
+            dt = from_tz.localize(dt)
+        else:  # Date and time provided
+            dt = datetime.strptime(time, "%Y-%m-%d %H:%M")
+            dt = from_tz.localize(dt)
+
+        # Convert to target timezone
+        target_dt = dt.astimezone(to_tz)
+
+        return {
+            "success": True,
+            "from": {
+                "time": dt.strftime("%Y-%m-%d %H:%M"),
+                "timezone": from_timezone,
+            },
+            "to": {
+                "time": target_dt.strftime("%Y-%m-%d %H:%M"),
+                "timezone": to_timezone,
+            },
+        }
+    except ValueError:
+        return {"success": False, "error": "Invalid time format. Use 'HH:MM' or 'YYYY-MM-DD HH:MM'"}
+    except Exception as exc:
+        logger.error("convert_timezone: %s", exc)
+        return {"success": False, "error": str(exc)}
+
+
+# ── Date Calculator ──────────────────────────────────────────────────────────
+
+async def calculate_date(
+    operation: str,
+    days: Optional[int] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+) -> dict[str, Any]:
+    """
+    Calculate dates: add days, subtract days, or get difference between dates.
+    """
+    try:
+        if operation == "difference":
+            if not end_date:
+                return {"success": False, "error": "end_date is required for difference operation"}
+            start = datetime.strptime(start_date or datetime.now().strftime("%Y-%m-%d"), "%Y-%m-%d")
+            end = datetime.strptime(end_date, "%Y-%m-%d")
+            diff = abs((end - start).days)
+            return {
+                "success": True,
+                "operation": "difference",
+                "start_date": start.strftime("%Y-%m-%d"),
+                "end_date": end.strftime("%Y-%m-%d"),
+                "days": diff,
+            }
+
+        if operation in ["add", "subtract"]:
+            if days is None:
+                return {"success": False, "error": "days parameter is required for add/subtract"}
+            start = datetime.strptime(
+                start_date or datetime.now().strftime("%Y-%m-%d"), "%Y-%m-%d"
+            )
+            if operation == "add":
+                result = start + timedelta(days=days)
+            else:
+                result = start - timedelta(days=days)
+            return {
+                "success": True,
+                "operation": operation,
+                "start_date": start.strftime("%Y-%m-%d"),
+                "result_date": result.strftime("%Y-%m-%d"),
+                "days_added": days if operation == "add" else -days,
+            }
+
+        return {"success": False, "error": f"Invalid operation: {operation}"}
+
+    except ValueError as exc:
+        return {"success": False, "error": f"Invalid date format: {exc}"}
+    except Exception as exc:
+        logger.error("calculate_date: %s", exc)
+        return {"success": False, "error": str(exc)}
+
+
+# ── Week Number ──────────────────────────────────────────────────────────────
+
+async def get_week_number(date: Optional[str] = None) -> dict[str, Any]:
+    """
+    Get ISO week number for a date.
+    """
+    try:
+        if date:
+            dt = datetime.strptime(date, "%Y-%m-%d")
+        else:
+            dt = datetime.now(pytz.UTC)
+        iso_calendar = dt.isocalendar()
+        return {
+            "success": True,
+            "date": dt.strftime("%Y-%m-%d"),
+            "week_number": iso_calendar[1],
+            "weekday": iso_calendar[2],
+            "year": iso_calendar[0],
+        }
+    except ValueError as exc:
+        return {"success": False, "error": f"Invalid date format: {exc}"}
+    except Exception as exc:
+        logger.error("get_week_number: %s", exc)
+        return {"success": False, "error": str(exc)}
+
+
+# ── Dispatcher ────────────────────────────────────────────────────────────────
+
+
+_EXECUTORS: dict[str, Any] = {
+    "get_current_datetime": get_current_datetime,
+    "get_user_location": get_user_location,
+    "brave_web_search": brave_web_search,
+    "brave_news_search": brave_news_search,
+    "calculator": calculator,
+    "generate_uuid": generate_uuid,
+    "get_weather": get_weather,
+    "convert_currency": convert_currency,
+    "convert_units": convert_units,
+    "convert_timezone": convert_timezone,
+    "calculate_date": calculate_date,
+    "get_week_number": get_week_number,
+}
+
+
+async def execute_tool_call(
+    tool_name: str, arguments: dict[str, Any]
+) -> dict[str, Any]:
+    """Dispatch *tool_name* with *arguments*; always returns a dict."""
+    if tool_name not in _EXECUTORS:
+        logger.error("Unknown tool: %s", tool_name)
+        return {"success": False, "error": f"Unknown tool: {tool_name!r}"}
+    try:
+        result = await _EXECUTORS[tool_name](**arguments)
+        logger.debug("tool %s → ok", tool_name)
+        return result
+    except TypeError as exc:
+        logger.error("tool %s bad args: %s", tool_name, exc)
+        return {"success": False, "error": f"Bad arguments: {exc}", "tool": tool_name}
+    except Exception as exc:
+        logger.error("tool %s failed: %s", tool_name, exc)
+        return {"success": False, "error": str(exc), "tool": tool_name}

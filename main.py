@@ -2,6 +2,15 @@
 router-llama / main.py
 Entry point for the FastAPI application.
 
+Startup OCR / PaddleOCR notes
+──────────────────────────────
+warm_up() is fired as a background asyncio task so it does not block the
+server from accepting requests.  A done-callback (_ocr_warmup_done) is
+attached to the task so any exception (e.g. PaddleOCR not installed, bad
+numpy ABI) is immediately logged at ERROR level instead of being silently
+dropped as an "unawaited task exception".  This makes "no paddle on start"
+failures visible in the startup output.
+
 Key design decisions
 ────────────────────
 - MemoryManager and LLMRouter pool are created ONCE inside the lifespan and
@@ -31,7 +40,42 @@ from models.memory import MemoryManager
 from pydantic import field_validator
 from pydantic_settings import BaseSettings
 from routers.chat import router as chat_router
+from tools import ToolRegistry
 from utils.ocr import OcrProcessor
+
+# ── OCR warm-up callback ──────────────────────────────────────────────────────
+
+
+def _ocr_warmup_done(task: asyncio.Task) -> None:
+    """
+    Callback attached to the OCR warm-up background task.
+
+    asyncio tasks that raise without being awaited produce a
+    "Task exception was never retrieved" warning that is easy to miss.
+    This callback promotes any exception to a proper ERROR log entry so
+    PaddlePaddle / PaddleOCR failures are immediately visible at startup.
+
+    On failure, ``app.state.ocr`` is reset to None so subsequent image
+    requests fall back to the graceful "no OCR available" response instead
+    of repeatedly hitting the broken processor instance.
+    """
+    exc = task.exception() if not task.cancelled() else None
+    if exc is not None:
+        import logging as _logging
+
+        _logging.getLogger(__name__).error(
+            "PaddleOCR warm-up FAILED — OCR will be unavailable. Cause: %s: %s",
+            type(exc).__name__,
+            exc,
+        )
+        # Disable the processor so future requests use the graceful fallback
+        # path instead of calling extract_from_messages() on a broken instance.
+        app.state.ocr = None
+    else:
+        import logging as _logging
+
+        _logging.getLogger(__name__).info("PaddleOCR warm-up complete ✓")
+
 
 # ── Settings ──────────────────────────────────────────────────────────────────
 
@@ -51,9 +95,19 @@ class Settings(BaseSettings):
     API_DEBUG: bool = False
 
     # Memory
-    MAX_CONVERSATION_HISTORY: int = 10
+    MAX_CONVERSATION_HISTORY: int = 7
     MEMORY_CHUNK_SIZE: int = 500
     MEMORY_EMBEDDING_MODEL: str = "sentence-transformers/all-MiniLM-L6-v2"
+
+    # Cost estimation — price per 1 000 000 tokens.
+    # Default 0.0 = free (local model). Set to cloud reference pricing to
+    # evaluate savings vs hosted APIs:
+    #   GPT-4o      : input=2.50   output=10.00
+    #   GPT-4o-mini : input=0.15   output=0.60
+    #   Claude 3.5  : input=3.00   output=15.00
+    COST_INPUT_PER_M_TOKENS: float = 0.0
+    COST_OUTPUT_PER_M_TOKENS: float = 0.0
+    COST_CURRENCY: str = "USD"
 
     # OCR — PaddleOCR CPU inference for image-to-text extraction.
     # Set OCR_ENABLED=false to disable OCR entirely (e.g. low-RAM deployments).
@@ -70,6 +124,16 @@ class Settings(BaseSettings):
     # Vision model endpoint (Phase 3 — leave empty until a vision LLM is deployed)
     # When set, image requests are routed here instead of going through OCR.
     VISION_MODEL_ENDPOINT: Optional[str] = None
+
+    # CORS — allowed cross-origin request origins.
+    # Wildcard ("*") is safe only for fully private/internal deployments where
+    # credentials (cookies, Authorization headers) are NOT required.  Browsers
+    # reject the combination allow_origins=["*"] + allow_credentials=True per
+    # the CORS specification, so allow_credentials is set to True only when
+    # specific origins are listed (see middleware setup below).
+    # To allow credentialed cross-origin requests, set CORS_ORIGINS in .env:
+    #   CORS_ORIGINS=http://localhost:3000,https://myapp.example.com
+    CORS_ORIGINS: list[str] = ["*"]
 
     @field_validator("DEFAULT_MODEL", mode="before")
     @classmethod
@@ -123,7 +187,12 @@ async def lifespan(app: FastAPI):
             f"only {len(endpoints)} endpoint(s) configured (0-based index)."
         )
 
-    # One MemoryManager shared across all requests
+    # Pool of LLMRouter instances — one per configured endpoint
+    llm_pool: list[LLMRouter] = [
+        LLMRouter(endpoint=url, index=i) for i, url in enumerate(endpoints)
+    ]
+
+    # One MemoryManager shared across all requests (uses first LLM for fact extraction)
     memory_manager = MemoryManager(
         redis_host=settings.REDIS_HOST,
         redis_port=settings.REDIS_PORT,
@@ -131,13 +200,9 @@ async def lifespan(app: FastAPI):
         qdrant_port=settings.QDRANT_PORT,
         embedding_model=settings.MEMORY_EMBEDDING_MODEL,
         max_history=settings.MAX_CONVERSATION_HISTORY,
+        llm=llm_pool[0] if llm_pool else None,
     )
     await memory_manager.initialize()
-
-    # Pool of LLMRouter instances — one per configured endpoint
-    llm_pool: list[LLMRouter] = [
-        LLMRouter(endpoint=url, index=i) for i, url in enumerate(endpoints)
-    ]
 
     # ── CapabilityRegistry ────────────────────────────────────────────────────
     # Phase 1: every MODEL_ENDPOINT_N is registered as a CHAT endpoint.
@@ -157,21 +222,59 @@ async def lifespan(app: FastAPI):
         )
         print(f"✓ Vision model endpoint registered: {vision_url}")
 
+    # ── ToolRegistry ──────────────────────────────────────────────────────────
+    # Initialize tool registry for LLM function calling
+    tool_registry = ToolRegistry.from_env()
+    print(f"✓ ToolRegistry: {len(tool_registry.get_enabled_tools())} tools enabled")
+    if tool_registry.get_enabled_tools():
+        print(f"  Tools: {', '.join(tool_registry.get_enabled_tools())}")
+
     # ── OcrProcessor ──────────────────────────────────────────────────────────
     ocr_processor: Optional[OcrProcessor] = None
     if settings.OCR_ENABLED:
-        ocr_processor = OcrProcessor(
-            lang=settings.OCR_LANG,
-            confidence_threshold=settings.OCR_CONFIDENCE_THRESHOLD,
-        )
-        if settings.OCR_WARMUP:
-            # Pre-load the PaddleOCR model in the background so the first
-            # OCR request has no cold-start latency.
-            asyncio.create_task(ocr_processor.warm_up())
-        print(
-            f"✓ OCR enabled (lang={settings.OCR_LANG}, "
-            f"threshold={settings.OCR_CONFIDENCE_THRESHOLD})"
-        )
+        try:
+            # Validate that paddleocr is importable before we proceed.
+            # This gives an immediate, readable error instead of a silent
+            # background-task failure.
+            import importlib
+
+            if importlib.util.find_spec("paddleocr") is None:
+                raise ImportError("paddleocr package not found")
+            if importlib.util.find_spec("paddle") is None:
+                raise ImportError("paddlepaddle package not found")
+
+            ocr_processor = OcrProcessor(
+                lang=settings.OCR_LANG,
+                confidence_threshold=settings.OCR_CONFIDENCE_THRESHOLD,
+            )
+            if settings.OCR_WARMUP:
+                # Pre-load the PaddleOCR model in the background so the first
+                # OCR request has no cold-start latency.  The done-callback
+                # surfaces any load error as an ERROR log instead of silently
+                # dropping it.
+                warmup_task = asyncio.create_task(ocr_processor.warm_up())
+                warmup_task.add_done_callback(_ocr_warmup_done)
+                print(
+                    f"✓ OCR enabled (lang={settings.OCR_LANG}, "
+                    f"threshold={settings.OCR_CONFIDENCE_THRESHOLD}) "
+                    f"— warm-up running in background"
+                )
+            else:
+                print(
+                    f"✓ OCR enabled (lang={settings.OCR_LANG}, "
+                    f"threshold={settings.OCR_CONFIDENCE_THRESHOLD}) "
+                    f"— warm-up skipped (OCR_WARMUP=false)"
+                )
+        except ImportError as exc:
+            print(
+                f"  ✗ OCR disabled — PaddleOCR/PaddlePaddle not installed: {exc}\n"
+                f"    To enable OCR, install dependencies (see requirements.txt comments):\n"
+                f'      pip install "numpy<2.0"\n'
+                f"      pip install paddlepaddle==2.6.2 "
+                f"-i https://www.paddlepaddle.org.cn/packages/stable/cpu/\n"
+                f'      pip install "paddleocr==2.7.3"'
+            )
+            ocr_processor = None
     else:
         print("  OCR disabled (OCR_ENABLED=false)")
 
@@ -180,6 +283,7 @@ async def lifespan(app: FastAPI):
     app.state.settings = settings
     app.state.capability_registry = capability_registry
     app.state.ocr = ocr_processor
+    app.state.tool_registry = tool_registry
 
     print(f"✓ {len(llm_pool)} model endpoint(s) registered")
     print(
@@ -187,8 +291,15 @@ async def lifespan(app: FastAPI):
     )
     print(f"✓ Embedding model: {settings.MEMORY_EMBEDDING_MODEL}")
     print(f"✓ Capability registry: {capability_registry.summary()}")
+    print(
+        f"✓ PaddleOCR: {'loaded (warm-up in progress…)' if ocr_processor is not None else 'NOT available'}"
+    )
 
     yield
+
+    # Drain shared httpx connection pools for every LLM endpoint.
+    for llm in llm_pool:
+        await llm.close()
 
     await memory_manager.close()
 
@@ -205,10 +316,14 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# allow_credentials=True is only valid when specific origins are listed.
+# The combination allow_origins=["*"] + allow_credentials=True is rejected
+# by every modern browser per the CORS specification (§3.2).
+_cors_use_credentials: bool = settings.CORS_ORIGINS != ["*"]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=settings.CORS_ORIGINS,
+    allow_credentials=_cors_use_credentials,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -245,7 +360,7 @@ async def health_check(request: Request):
 
 if __name__ == "__main__":
     uvicorn.run(
-        "app:app",
+        "main:app",  # module is main.py, not the app/ package
         host="0.0.0.0",
         port=settings.API_PORT,
         reload=settings.API_DEBUG,

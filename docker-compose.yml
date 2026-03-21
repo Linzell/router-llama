@@ -46,7 +46,7 @@ services:
 
     # ── Qdrant — long-term semantic memory ────────────────────────────────────
     qdrant:
-        image: qdrant/qdrant:latest
+        image: qdrant/qdrant:v1.17.0
         container_name: qdrant-memory
         restart: unless-stopped
         volumes:
@@ -132,6 +132,25 @@ services:
             # The router will route image requests to this endpoint instead of
             # falling back to OCR.
             # - VISION_MODEL_ENDPOINT=http://host.docker.internal:8002
+
+            # ── Tools / Function Calling ──────────────────────────────────────
+            # LLM function calling system — enables the model to use external tools.
+            # Tools are automatically injected into requests that don't specify them.
+            #
+            # These are read from .env by default; documented here for visibility.
+            #
+            # TOOLS_ENABLE_DATETIME=true     — Date/time tools (auto-enabled)
+            # TOOLS_ENABLE_CALCULATOR=true   — Calculator tool (auto-enabled)
+            # TOOLS_ENABLE_UTILITIES=true    — UUID generator (auto-enabled)
+            # TOOLS_ENABLE_SEARCH=true       — Web search tools (requires BRAVE_API_KEY)
+            # TOOLS_ENABLE_ALL=false         — Override: enable all tools
+            #
+            # BRAVE_API_KEY=BSAxxx...        — Required for brave_web_search and
+            #                                  brave_news_search tools. Get a free
+            #                                  API key at: https://brave.com/search/api/
+            #
+            # These are NOT overridden here; they come from .env so configuration
+            # is centralized. See .env.example for detailed documentation.
 
         volumes:
             # EasyOCR model cache — only relevant when PRELOAD_OCR_MODELS=false

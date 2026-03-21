@@ -208,10 +208,25 @@ class OcrProcessor:
         Call this from the FastAPI lifespan hook so the model is already in
         memory before the first real request arrives.  The call is dispatched
         to a thread-pool executor so the event loop is not blocked.
+
+        Errors (e.g. PaddleOCR not installed, wrong numpy ABI) are caught and
+        re-raised with a descriptive message so the done-callback in main.py
+        can surface them as ERROR log entries instead of silent task failures.
         """
         loop = asyncio.get_event_loop()
-        await loop.run_in_executor(None, self._load_ocr)
-        logger.info("PaddleOCR warm-up complete.")
+        try:
+            await loop.run_in_executor(None, self._load_ocr)
+            logger.info("PaddleOCR warm-up complete.")
+        except RuntimeError:
+            # _load_ocr already wraps ImportError with an install hint —
+            # re-raise as-is so the caller gets the full message.
+            raise
+        except Exception as exc:
+            # Unexpected errors (bad numpy ABI, SIGILL on old CPU, etc.) get
+            # a clear prefix so they stand out in the log.
+            raise RuntimeError(
+                f"PaddleOCR model failed to load (lang={self._lang}): {exc}"
+            ) from exc
 
     # ── Synchronous OCR helpers (run in executor) ─────────────────────────────
 
