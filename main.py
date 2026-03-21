@@ -228,6 +228,25 @@ async def lifespan(app: FastAPI):
     print(f"✓ ToolRegistry: {len(tool_registry.get_enabled_tools())} tools enabled")
     if tool_registry.get_enabled_tools():
         print(f"  Tools: {', '.join(tool_registry.get_enabled_tools())}")
+    
+    # Load agents (OpenCode format)
+    from tools.agents import create_default_agents as create_agents
+    agent_registry = create_agents()
+    if agent_registry.get_all():
+        print(f"✓ Agents: {agent_registry.summary()['total']} loaded")
+        for a in agent_registry.get_all():
+            print(f"  - {a.name} ({a.mode})")
+    
+    # Load skills (SKILL.md format) from tools/skills
+    from tools.skills import load_all_skills
+    skill_registry = load_all_skills()
+    if skill_registry.get_all():
+        print(f"✓ Skills: {skill_registry.summary()['total']} loaded")
+    
+    # Configure skill execution
+    from tools.executors import configure_skill_execution
+    if skill_registry.get_all():
+        configure_skill_execution(skill_registry)
 
     # ── OcrProcessor ──────────────────────────────────────────────────────────
     ocr_processor: Optional[OcrProcessor] = None
@@ -284,6 +303,8 @@ async def lifespan(app: FastAPI):
     app.state.capability_registry = capability_registry
     app.state.ocr = ocr_processor
     app.state.tool_registry = tool_registry
+    app.state.agent_registry = agent_registry
+    app.state.skill_registry = skill_registry
 
     print(f"✓ {len(llm_pool)} model endpoint(s) registered")
     print(
@@ -332,6 +353,13 @@ app.add_middleware(
 # Routes are fully qualified in chat.py (/v1/... and /api/v1/...)
 # so no prefix is needed here.
 app.include_router(chat_router, tags=["chat"])
+
+# MCP server for OpenCode/agent integration
+try:
+    from routers.mcp import router as mcp_router
+    app.include_router(mcp_router, tags=["mcp"])
+except ImportError:
+    pass
 
 
 @app.get("/", tags=["meta"])

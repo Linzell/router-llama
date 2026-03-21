@@ -362,10 +362,11 @@ async def get_weather(
         current = data.get("current_weather", {})
         current_weather = {
             "time": current.get("time", ""),
-            "temperature": current.get("temperature_2m"),
-            "windspeed": current.get("windspeed_10m"),
-            "winddirection": current.get("winddirection_10m"),
-            "precipitation": current.get("precipitation"),
+            "temperature": current.get("temperature"),
+            "windspeed": current.get("windspeed"),
+            "winddirection": current.get("winddirection"),
+            "is_day": current.get("is_day"),
+            "weathercode": current.get("weathercode"),
         }
 
         # Additional data if requested
@@ -744,11 +745,46 @@ _EXECUTORS: dict[str, Any] = {
     "get_week_number": get_week_number,
 }
 
+# Skill execution (SKILL.md format)
+_skill_registry = None
+
+
+def configure_skill_execution(registry) -> None:
+    """Configure skill execution with registry."""
+    global _skill_registry
+    _skill_registry = registry
+    logger.info("Skill execution configured with %d skills", len(registry.get_all()))
+
+
+async def execute_skill(skill_name: str, input: str, context: str = None) -> dict[str, Any]:
+    """Execute a skill by name."""
+    if _skill_registry is None:
+        return {"success": False, "error": "Skill execution not configured."}
+    
+    skill = _skill_registry.get(skill_name)
+    if skill is None:
+        return {"success": False, "error": f"Unknown skill: {skill_name}"}
+    
+    try:
+        result = await skill.execute(input=input, context=context)
+        return result
+    except Exception as exc:
+        logger.error("execute_skill %s: %s", skill_name, exc)
+        return {"success": False, "error": str(exc), "skill": skill_name}
+
 
 async def execute_tool_call(
     tool_name: str, arguments: dict[str, Any]
 ) -> dict[str, Any]:
     """Dispatch *tool_name* with *arguments*; always returns a dict."""
+    
+    # Handle skill tool calls (format: skill_<name>)
+    if tool_name.startswith("skill_"):
+        skill_name = tool_name[6:]
+        input_val = arguments.get("input", "")
+        context = arguments.get("context")
+        return await execute_skill(skill_name, input_val, context)
+    
     if tool_name not in _EXECUTORS:
         logger.error("Unknown tool: %s", tool_name)
         return {"success": False, "error": f"Unknown tool: {tool_name!r}"}

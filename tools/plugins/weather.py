@@ -85,10 +85,11 @@ async def execute(
         current = data.get("current_weather", {})
         current_weather = {
             "time": current.get("time", ""),
-            "temperature": current.get("temperature_2m"),
-            "windspeed": current.get("windspeed_10m"),
-            "winddirection": current.get("winddirection_10m"),
-            "precipitation": current.get("precipitation"),
+            "temperature": current.get("temperature"),
+            "windspeed": current.get("windspeed"),
+            "winddirection": current.get("winddirection"),
+            "is_day": current.get("is_day"),
+            "weathercode": current.get("weathercode"),
         }
 
         additional = {}

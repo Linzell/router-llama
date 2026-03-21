@@ -1,0 +1,10 @@
+{
+    "$schema": "https://opencode.ai/config.json",
+    "mcp": {
+        "router-llama": {
+            "type": "remote",
+            "url": "http://192.168.1.76:8000/mcp",
+            "enabled": true
+        }
+    }
+}
