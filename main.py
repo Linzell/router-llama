@@ -354,12 +354,12 @@ app.add_middleware(
 # so no prefix is needed here.
 app.include_router(chat_router, tags=["chat"])
 
-# MCP server for OpenCode/agent integration (DISABLED)
-# try:
-#     from routers.mcp import router as mcp_router
-#     app.include_router(mcp_router, tags=["mcp"])
-# except ImportError:
-#     pass
+# MCP server for OpenCode/agent integration
+try:
+    from routers.mcp import router as mcp_router
+    app.include_router(mcp_router, tags=["mcp"])
+except ImportError:
+    pass
 
 
 @app.get("/", tags=["meta"])
