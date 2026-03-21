@@ -228,7 +228,7 @@ async def lifespan(app: FastAPI):
     print(f"✓ ToolRegistry: {len(tool_registry.get_enabled_tools())} tools enabled")
     if tool_registry.get_enabled_tools():
         print(f"  Tools: {', '.join(tool_registry.get_enabled_tools())}")
-    
+
     # Load agents (OpenCode format)
     from tools.agents import create_default_agents as create_agents
     agent_registry = create_agents()
@@ -236,13 +236,13 @@ async def lifespan(app: FastAPI):
         print(f"✓ Agents: {agent_registry.summary()['total']} loaded")
         for a in agent_registry.get_all():
             print(f"  - {a.name} ({a.mode})")
-    
-    # Load skills (SKILL.md format) from tools/skills
+
+    # Load skills (SKILL.md format)
     from tools.skills import load_all_skills
     skill_registry = load_all_skills()
     if skill_registry.get_all():
         print(f"✓ Skills: {skill_registry.summary()['total']} loaded")
-    
+
     # Configure skill execution
     from tools.executors import configure_skill_execution
     if skill_registry.get_all():
@@ -354,12 +354,12 @@ app.add_middleware(
 # so no prefix is needed here.
 app.include_router(chat_router, tags=["chat"])
 
-# MCP server for OpenCode/agent integration
-try:
-    from routers.mcp import router as mcp_router
-    app.include_router(mcp_router, tags=["mcp"])
-except ImportError:
-    pass
+# MCP server for OpenCode/agent integration (DISABLED)
+# try:
+#     from routers.mcp import router as mcp_router
+#     app.include_router(mcp_router, tags=["mcp"])
+# except ImportError:
+#     pass
 
 
 @app.get("/", tags=["meta"])
