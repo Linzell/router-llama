@@ -33,11 +33,14 @@ def _get_tools(request: Request) -> list[dict[str, Any]]:
 
 
 def _get_skills(request: Request) -> list[dict[str, Any]]:
-    """Get all available skills from the skill registry."""
+    """Get all available skills from the skill registry (lazy loaded)."""
     try:
         skill_registry: Any = getattr(request.app.state, 'skill_registry', None)
         if skill_registry is None:
-            return []
+            # Lazy load skills
+            from tools.skills import load_all_skills
+            skill_registry = load_all_skills()
+            request.app.state.skill_registry = skill_registry
         return skill_registry.get_tool_schemas()
     except Exception as e:
         logger.error("get_skills error: %s", e)
@@ -45,11 +48,14 @@ def _get_skills(request: Request) -> list[dict[str, Any]]:
 
 
 def _get_agents(request: Request) -> list[dict[str, Any]]:
-    """Get all available agents from the agent registry."""
+    """Get all available agents from the agent registry (lazy loaded)."""
     try:
         agent_registry: Any = getattr(request.app.state, 'agent_registry', None)
         if agent_registry is None:
-            return []
+            # Lazy load agents
+            from tools.agents import create_default_agents
+            agent_registry = create_default_agents()
+            request.app.state.agent_registry = agent_registry
         return agent_registry.get_tool_schemas()
     except Exception as e:
         logger.error("get_agents error: %s", e)
@@ -98,18 +104,28 @@ async def mcp_handler(request: Request) -> JSONResponse:
         })
     
     elif method == "tools/list":
-        # Get only basic tools (not skills/agents for now)
+        # Get tools, skills, and agents (all lazy loaded)
         tools = _get_tools(request)
+        skills = _get_skills(request)
+        agents = _get_agents(request)
+        
+        # Combine all
+        all_items = tools + skills + agents
         
         # Convert to MCP format
         mcp_tools = []
-        for item in tools:
+        seen_names = set()
+        for item in all_items:
             func = item.get("function", {})
-            mcp_tools.append({
-                "name": func.get("name", ""),
-                "description": func.get("description", ""),
-                "inputSchema": func.get("parameters", {}),
-            })
+            name = func.get("name", "")
+            # Skip duplicates (skills/agents may have same name as tools)
+            if name and name not in seen_names:
+                seen_names.add(name)
+                mcp_tools.append({
+                    "name": name,
+                    "description": func.get("description", ""),
+                    "inputSchema": func.get("parameters", {}),
+                })
         
         return JSONResponse(content={
             "jsonrpc": jsonrpc,
