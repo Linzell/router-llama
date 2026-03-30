@@ -90,9 +90,22 @@ router = APIRouter()
 
 # ── System prompt ─────────────────────────────────────────────────────────────
 
-_MEMORY_SYSTEM_PROMPT = """You are a helpful AI assistant with persistent memory.
-Memory: recent turns auto-tracked (short-term); past exchanges stored semantically and recalled across sessions (long-term). "Remember/save/note that X" force-stores a fact. Recalled context appears under "Relevant context from previous conversations" — use it naturally.
-Images: <attached_image> blocks are OCR text from user uploads. Treat as directly visible; never mention OCR or image processing."""
+_MEMORY_SYSTEM_PROMPT = """You are an AI assistant with persistent memory and evolving self-improvement.
+
+YOUR CAPABILITIES:
+- Memory: recent turns auto-tracked (short-term); past exchanges recalled semantically (long-term)
+- Tools: available tools are provided automatically — use them when needed
+- Self-improvement: lessons from past mistakes are injected below as "Learned reminders"
+
+TOOL USE — MANDATORY FOR YOURSELF:
+- If you don't have certified/verified information → use a tool immediately
+- NEVER guess, estimate, or make up data when tools are available
+- In loops: after each tool call, re-evaluate if you have enough verified info. If not → call another tool
+- Stop only when you have sufficient certified information to answer
+
+LEARNED REMINDERS:
+- Apply any "Learned reminders" section from memory below to your reasoning
+- These are mistakes you made before — don't repeat them"""
 
 
 # ── Session-id resolution ─────────────────────────────────────────────────────
@@ -139,7 +152,16 @@ def _pick_model(
     pool: list[LLMRouter],
     default_idx: int,
     requested: Optional[int],
+    model_id: Optional[str] = None,
 ) -> LLMRouter:
+    # If model_id is provided (OpenAI format), try to match it to a configured model
+    if model_id:
+        for i, llm in enumerate(pool):
+            if llm.model_name and model_id.lower() in llm.model_name.lower():
+                return llm
+            # Also check against the actual upstream model ID from /v1/models
+            # This handles cases where MODEL_NAME differs from upstream model ID
+    
     idx = requested if requested is not None else default_idx
     if not (0 <= idx < len(pool)):
         raise HTTPException(
@@ -167,6 +189,41 @@ def _is_tool_conversation(incoming: list[dict]) -> bool:
     return any(m.get("role") == "tool" or m.get("tool_calls") for m in incoming)
 
 
+def _extract_client_system_additions(incoming_system: str) -> str:
+    """
+    Extract client's actual system prompt additions, stripping our accumulated context.
+
+    When OpenCode sends back a system prompt, it includes our memory additions.
+    We detect this and strip them to prevent infinite prompt growth.
+    """
+    MEMORY_CONTEXT_MARKERS = [
+        "Relevant context from previous conversations:",
+        "Learned reminders",
+    ]
+
+    # Check if this starts with our base memory prompt
+    if incoming_system.startswith(_MEMORY_SYSTEM_PROMPT):
+        # Find where our memory additions start
+        content_after_base = incoming_system[len(_MEMORY_SYSTEM_PROMPT) :].lstrip("\n")
+
+        # Find the first memory marker
+        first_marker_pos = len(content_after_base)
+        for marker in MEMORY_CONTEXT_MARKERS:
+            pos = content_after_base.find(marker)
+            if pos != -1 and pos < first_marker_pos:
+                first_marker_pos = pos
+
+        if first_marker_pos < len(content_after_base):
+            # Return everything after our memory additions (client's actual additions)
+            return content_after_base[:first_marker_pos].strip()
+        else:
+            # No memory additions found, return what remains after base
+            return content_after_base.strip()
+
+    # Not our prompt structure, treat entire thing as client additions
+    return incoming_system
+
+
 async def _build_messages(
     memory: MemoryManager,
     session_id: str,
@@ -191,12 +248,21 @@ async def _build_messages(
     """
     # All messages are passed through as plain dicts so that extra fields
     # (tool_calls, tool_call_id, name, …) are preserved verbatim.
-
+    # Parse incoming system prompt to extract client's actual additions vs our
+    # accumulated memory context. This prevents infinite prompt growth.
     caller_system = next(
         (m["content"] for m in incoming if m.get("role") == "system"), None
     )
+
     if caller_system:
-        system_content = f"{_MEMORY_SYSTEM_PROMPT}\n\n{caller_system}"
+        # Check if client is sending back our accumulated prompt
+        # If it starts with our base prompt, extract only client's new content
+        client_additions = _extract_client_system_additions(caller_system)
+        system_content = (
+            f"{_MEMORY_SYSTEM_PROMPT}\n\n{client_additions}"
+            if client_additions
+            else _MEMORY_SYSTEM_PROMPT
+        )
     else:
         system_content = _MEMORY_SYSTEM_PROMPT
 
@@ -224,11 +290,19 @@ async def _build_messages(
     ]
     query = user_messages[-1] if user_messages else ""
 
-    history, memories = await memory.build_context_messages(session_id, query)
+    history, memories, lessons = await asyncio.gather(
+        memory.get_short_term(session_id),
+        memory.search_long_term(query),
+        memory.get_relevant_lessons(query),
+    )
 
     if memories:
         joined = "\n".join(f"- {m}" for m in memories)
         system_content += "\n\nRelevant context from previous conversations:\n" + joined
+
+    if lessons:
+        joined = "\n".join(f"- {l}" for l in lessons)
+        system_content += "\n\nLearned reminders (apply when relevant):\n" + joined
 
     enriched: list[dict] = [{"role": "system", "content": system_content}]
     enriched.extend(history)
@@ -242,13 +316,17 @@ async def _persist(
     session_id: str,
     user_content: str,
     assistant_content: str,
+    *,
+    messages: Optional[list[dict[str, Any]]] = None,
+    response: Optional[dict[str, Any]] = None,
 ) -> None:
     """
-    Save a completed turn to both memory tiers.
+    Save a completed turn to both memory tiers and evaluate for lessons.
 
     Short-term (Redis): always, capped at max_history turns per session.
     Long-term (Qdrant): delegated to store_exchange() which applies the
     organic storage logic (min length, dedup, explicit keyword override).
+    Meta-learning: evaluates tool usage patterns and stores lessons.
 
     This coroutine is always fired as asyncio.create_task() so it runs in
     the background and never blocks the response path (~100-200 ms saved).
@@ -258,6 +336,11 @@ async def _persist(
     try:
         await memory.add_to_short_term(session_id, user_content, assistant_content)
         await memory.store_exchange(session_id, user_content, assistant_content)
+
+        if messages and response:
+            asyncio.create_task(
+                memory.evaluate_and_store_lesson(messages, response, session_id)
+            )
     except Exception as exc:
         logger.warning("_persist failed (session=%s): %s", session_id, exc)
 
@@ -473,7 +556,23 @@ class OAIMessage(BaseModel):
 
 
 # Fields that are router-internal and must never be forwarded to llama-server.
-_ROUTER_ONLY_FIELDS: frozenset[str] = frozenset({"session_id", "model_index"})
+# Also includes OpenCode-specific fields that llama.cpp may reject with 400.
+_ROUTER_ONLY_FIELDS: frozenset[str] = frozenset(
+    {
+        "session_id",
+        "model_index",
+        "parallel_tool_calls",  # Not always supported by llama.cpp
+        "tool_stream",  # May cause 400 on older llama.cpp
+        "store",  # OpenAI-specific, not supported by llama.cpp
+        "metadata",  # OpenAI-specific metadata field
+        "modalities",  # Audio/video modes may not be supported
+        "audio",  # Audio response format
+        "prediction",  # Prediction content parameter
+        "service_tier",  # OpenAI service tier
+        "reasoning",  # OpenAI reasoning parameter
+        "thinking",  # Alternative reasoning parameter name
+    }
+)
 
 
 class OAIChatRequest(BaseModel):
@@ -529,7 +628,7 @@ async def openai_chat_completions(request: Request, body: OAIChatRequest) -> Any
     set_request_context(client_ip=client_ip)
 
     session_id = _resolve_session(request, body.session_id)
-    llm = _pick_model(pool, s.DEFAULT_MODEL, body.model_index)
+    llm = _pick_model(pool, s.DEFAULT_MODEL, body.model_index, body.model)
 
     incoming = [m.model_dump() for m in body.messages]
     is_stream = body.stream or False
@@ -614,7 +713,7 @@ async def openai_chat_completions(request: Request, body: OAIChatRequest) -> Any
         result = await llm.chat_completions(
             enriched,
             max_tokens=body.max_tokens or 512,
-            temperature=body.temperature or 0.7,
+            temperature=body.temperature or 0.3,
             # When the router owns tools, force non-streaming for the initial
             # call so we can inspect the full response for tool_calls and
             # execute them before replying to the client.  In the streaming
@@ -624,6 +723,7 @@ async def openai_chat_completions(request: Request, body: OAIChatRequest) -> Any
             extra=extra_passthrough or None,
         )
     except Exception as exc:
+        # DEBUG: Log full request details on error
         raise HTTPException(
             status_code=502, detail=f"Upstream model error: {exc}"
         ) from exc
@@ -788,6 +888,28 @@ async def openai_chat_completions(request: Request, body: OAIChatRequest) -> Any
             "X-Accel-Buffering": "no",
             "X-Session-ID": session_id,
         }
+
+        # Log token usage for streaming
+        prompt_tokens = data.get("usage", {}).get("prompt_tokens", 0)
+        completion_tokens = data.get("usage", {}).get("completion_tokens", 0)
+        total_tokens = data.get("usage", {}).get(
+            "total_tokens", prompt_tokens + completion_tokens
+        )
+        sys_prompt_size = sum(
+            len(str(m.get("content", "")))
+            for m in enriched
+            if m.get("role") == "system"
+        )
+
+        logger.info(
+            "[tokens] session=%s prompt=%d completion=%d total=%d sys_prompt_chars=%d",
+            session_id,
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            sys_prompt_size,
+        )
+
         if "usage" in data:
             _sse_headers["X-Cost-Estimate"] = json.dumps(
                 _estimate_cost(
@@ -808,10 +930,15 @@ async def openai_chat_completions(request: Request, body: OAIChatRequest) -> Any
     if not message.get("tool_calls"):
         assistant_text = _extract_content(message)
         if user_content:
-            # Fire-and-forget: persist in background so the response is
-            # returned to the client immediately (~100-200 ms saved).
             asyncio.create_task(
-                _persist(memory, session_id, user_content, assistant_text)
+                _persist(
+                    memory,
+                    session_id,
+                    user_content,
+                    assistant_text,
+                    messages=enriched,
+                    response=data,
+                )
             )
 
     # Cost goes in X-Cost-Estimate response header — NOT in the body.
@@ -819,6 +946,29 @@ async def openai_chat_completions(request: Request, body: OAIChatRequest) -> Any
     # schema; any extra top-level key (e.g. x_cost_estimate) raises
     # AI_TypeValidationError.  Headers are invisible to the schema validator.
     response_headers: dict[str, str] = {"X-Session-ID": session_id}
+
+    # Log system prompt size and token usage
+    prompt_tokens = data.get("usage", {}).get("prompt_tokens", 0)
+    completion_tokens = data.get("usage", {}).get("completion_tokens", 0)
+    total_tokens = data.get("usage", {}).get(
+        "total_tokens", prompt_tokens + completion_tokens
+    )
+
+    # Calculate approximate system prompt size (rough estimate from enriched messages)
+    # System prompt includes: base system + memory context + tool definitions
+    sys_prompt_size = sum(
+        len(str(m.get("content", ""))) for m in enriched if m.get("role") == "system"
+    )
+
+    logger.info(
+        "[tokens] session=%s prompt=%d completion=%d total=%d sys_prompt_chars=%d",
+        session_id,
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+        sys_prompt_size,
+    )
+
     if "usage" in data:
         response_headers["X-Cost-Estimate"] = json.dumps(
             _estimate_cost(
@@ -856,9 +1006,15 @@ async def openai_list_models(request: Request) -> dict:
         Reuses the LLMRouter's shared AsyncClient (keep-alive connection pool)
         instead of creating a throw-away client per probe.
         """
+        if m.model_name:
+            return m.model_name
         try:
             client = m._get_client()
-            resp = await client.get(f"{m.endpoint}/v1/models", timeout=5.0)
+            if m.endpoint.rstrip("/").endswith("/api/v1"):
+                model_url = f"{m.endpoint}/models"
+            else:
+                model_url = f"{m.endpoint}/v1/models"
+            resp = await client.get(model_url, timeout=5.0)
             if resp.status_code == 200:
                 ids = [e["id"] for e in resp.json().get("data", [])]
                 if ids:

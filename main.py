@@ -86,6 +86,7 @@ class Settings(BaseSettings):
     REDIS_PORT: int = 6379
     QDRANT_HOST: str = "qdrant"
     QDRANT_PORT: int = 6333
+    QDRANT_API_KEY: Optional[str] = None
 
     # Routing — 0-based index into the MODEL_ENDPOINT_N list
     DEFAULT_MODEL: int = 0
@@ -135,6 +136,15 @@ class Settings(BaseSettings):
     #   CORS_ORIGINS=http://localhost:3000,https://myapp.example.com
     CORS_ORIGINS: list[str] = ["*"]
 
+    # Skills system - enable/disable loading 1300+ skills at startup
+    SKILLS_ENABLED: bool = True
+    # Max skills to load at startup (0 = all, for development only)
+    # In production, keep this small to avoid 502 errors from huge prompts
+    MAX_SKILLS_LOADED: int = 30
+    # Filter to keep only top useful skills (by name pattern)
+    # Empty = all allowed. Patterns are checked with "in" (partial match)
+    SKILLS_ALLOWLIST: str = ""
+
     @field_validator("DEFAULT_MODEL", mode="before")
     @classmethod
     def _default_model_non_negative(cls, v: int) -> int:
@@ -156,6 +166,18 @@ class Settings(BaseSettings):
                 endpoints.append(val)
         return endpoints
 
+    @property
+    def model_names(self) -> list[Optional[str]]:
+        """
+        Collect MODEL_NAME_1 … MODEL_NAME_9 from the environment.
+        Returns None for any unset variable (uses default in LLMRouter).
+        """
+        names: list[Optional[str]] = []
+        for i in range(1, 10):
+            val = os.getenv(f"MODEL_NAME_{i}", "").strip()
+            names.append(val or None)
+        return names
+
     class Config:
         env_file = ".env"
         extra = "ignore"  # silently ignore MODEL_ENDPOINT_N keys in pydantic
@@ -175,6 +197,7 @@ async def lifespan(app: FastAPI):
     and the new .capability_registry / .ocr singletons.
     """
     endpoints = settings.model_endpoints
+    model_names = settings.model_names
     if not endpoints:
         raise RuntimeError(
             "No model endpoints found. "
@@ -189,7 +212,8 @@ async def lifespan(app: FastAPI):
 
     # Pool of LLMRouter instances — one per configured endpoint
     llm_pool: list[LLMRouter] = [
-        LLMRouter(endpoint=url, index=i) for i, url in enumerate(endpoints)
+        LLMRouter(endpoint=url, index=i, model_name=model_names[i])
+        for i, url in enumerate(endpoints)
     ]
 
     # One MemoryManager shared across all requests (uses first LLM for fact extraction)
@@ -198,6 +222,7 @@ async def lifespan(app: FastAPI):
         redis_port=settings.REDIS_PORT,
         qdrant_host=settings.QDRANT_HOST,
         qdrant_port=settings.QDRANT_PORT,
+        qdrant_api_key=settings.QDRANT_API_KEY,
         embedding_model=settings.MEMORY_EMBEDDING_MODEL,
         max_history=settings.MAX_CONVERSATION_HISTORY,
         llm=llm_pool[0] if llm_pool else None,
@@ -233,7 +258,22 @@ async def lifespan(app: FastAPI):
     agent_registry = None
 
     # Load skills (SKILL.md format) - lazy load only when needed
+    # SKILLS_ENABLED=false skips loading entirely to save memory/time
+    # MAX_SKILLS_LOADED limits MCP tool list size to avoid huge prompts
+    # SKILLS_ALLOWLIST filters to only useful skills (comma-separated patterns)
     skill_registry = None
+    if settings.SKILLS_ENABLED:
+        try:
+            from tools.skills import load_all_skills
+            allowlist = [p.strip() for p in settings.SKILLS_ALLOWLIST.split(",") if p.strip()]
+            skill_registry = load_all_skills(
+                max_skills=settings.MAX_SKILLS_LOADED,
+                allowlist=allowlist if allowlist else None
+            )
+            print(f"✓ SkillRegistry: {len(skill_registry.get_all())} skills loaded (max: {settings.MAX_SKILLS_LOADED}, allowlist: {len(allowlist)} patterns)")
+        except Exception as e:
+            print(f"  ✗ Skills disabled — failed to load: {e}")
+            skill_registry = None
 
     # ── OcrProcessor ──────────────────────────────────────────────────────────
     ocr_processor: Optional[OcrProcessor] = None
@@ -374,9 +414,16 @@ async def health_check(request: Request):
 
 
 if __name__ == "__main__":
+    # Configure logging to see token stats
+    import logging
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+    )
     uvicorn.run(
         "main:app",  # module is main.py, not the app/ package
         host="0.0.0.0",
         port=settings.API_PORT,
         reload=settings.API_DEBUG,
+        log_level="info",
     )

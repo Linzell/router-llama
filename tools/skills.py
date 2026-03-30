@@ -149,9 +149,12 @@ class SkillRegistry:
         """Get all registered skills."""
         return list(self._skills.values())
     
-    def get_tool_schemas(self) -> list[dict[str, Any]]:
+    def get_tool_schemas(self, limit: Optional[int] = None) -> list[dict[str, Any]]:
         """Get tool schemas for all registered skills."""
-        return [skill.to_tool_schema() for skill in self._skills.values()]
+        skills = list(self._skills.values())
+        if limit and limit > 0:
+            skills = skills[:limit]
+        return [skill.to_tool_schema() for skill in skills]
     
     def is_registered(self, name: str) -> bool:
         """Check if a skill is registered."""
@@ -418,7 +421,7 @@ def discover_skills_from_path(path: str) -> list[Skill]:
     return skills
 
 
-def load_all_skills() -> SkillRegistry:
+def load_all_skills(max_skills: Optional[int] = None, allowlist: Optional[list[str]] = None) -> SkillRegistry:
     """
     Load all skills from built-in and custom paths.
     
@@ -426,6 +429,10 @@ def load_all_skills() -> SkillRegistry:
     1. tools/skills/builtins/ - built-in skills
     2. tools/skills/downloaded/ - downloaded skills (auto-loaded if exists)
     3. SKILLS_PATH env var - custom skills directory
+    
+    Args:
+        max_skills: Maximum number of skills to load (None = all)
+        allowlist: List of name patterns to filter skills (empty = all allowed)
     """
     import os
     
@@ -435,27 +442,52 @@ def load_all_skills() -> SkillRegistry:
     builtin_path = os.path.join(os.path.dirname(__file__), "skills", "builtins")
     if os.path.exists(builtin_path):
         builtin_skills = discover_skills_from_path(builtin_path)
+        builtin_skills = _filter_skills(builtin_skills, allowlist)
         for skill in builtin_skills:
             registry.register(skill)
         logger.info("Loaded %d built-in skills", len(builtin_skills))
     
     # Load downloaded skills (if downloaded folder exists)
-    downloaded_path = os.path.join(os.path.dirname(__file__), "skills", "downloaded")
-    if os.path.exists(downloaded_path):
-        downloaded_skills = discover_skills_from_path(downloaded_path)
-        for skill in downloaded_skills:
-            registry.register(skill)
-        logger.info("Loaded %d downloaded skills", len(downloaded_skills))
+    # Apply max_skills limit to prevent huge prompts
+    if max_skills is None or len(registry._skills) < max_skills:
+        downloaded_path = os.path.join(os.path.dirname(__file__), "skills", "downloaded")
+        if os.path.exists(downloaded_path):
+            remaining = max_skills - len(registry._skills) if max_skills else None
+            downloaded_skills = discover_skills_from_path(downloaded_path)
+            # Apply allowlist filter
+            downloaded_skills = _filter_skills(downloaded_skills, allowlist)
+            if remaining is not None and len(downloaded_skills) > remaining:
+                logger.info("Limiting to %d of %d downloaded skills", remaining, len(downloaded_skills))
+                downloaded_skills = downloaded_skills[:remaining]
+            for skill in downloaded_skills:
+                registry.register(skill)
+            logger.info("Loaded %d downloaded skills", len(downloaded_skills))
     
     # Load custom skills from SKILLS_PATH
     custom_path = os.getenv("SKILLS_PATH", "").strip()
     if custom_path:
         custom_skills = discover_skills_from_path(custom_path)
+        custom_skills = _filter_skills(custom_skills, allowlist)
         for skill in custom_skills:
             registry.register(skill)
         logger.info("Loaded %d custom skills from %s", len(custom_skills), custom_path)
     
     return registry
+
+
+def _filter_skills(skills: list[Skill], allowlist: Optional[list[str]] = None) -> list[Skill]:
+    """Filter skills by allowlist patterns."""
+    if not allowlist:
+        return skills
+    
+    filtered = []
+    for skill in skills:
+        # Check if skill name matches any allowlist pattern
+        for pattern in allowlist:
+            if pattern.lower() in skill.name.lower():
+                filtered.append(skill)
+                break
+    return filtered
 
 
 # Default skill handlers (for backwards compatibility)

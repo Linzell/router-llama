@@ -75,9 +75,16 @@ class LLMRouter:
 
     llama.cpp speaks POST /v1/chat/completions (OpenAI format).
 
+    OpenRouter support
+    ------------------
+    Set OPENROUTER_API_KEY env var and use an endpoint like:
+      MODEL_ENDPOINT_1=https://openrouter.ai/api/v1
+    The router will include the API key in requests and use the
+    configured model name (via MODEL_NAME env var) instead of the default.
+
     Streaming
     ---------
-    OpenCode (and the AI SDK) sends ``stream: true`` by default.
+    OpenCode (and the AI SDK) sends stream: true by default.
     llama-server responds with ``text/event-stream`` SSE chunks.
     If we try to call ``response.json()`` on an SSE body we get
     ``JSONDecodeError: Expecting value: line 1 column 1``.
@@ -108,9 +115,11 @@ class LLMRouter:
     router.close()`` from the FastAPI lifespan cleanup to drain the pool.
     """
 
-    def __init__(self, endpoint: str, index: int = 0) -> None:
+    def __init__(self, endpoint: str, index: int = 0, model_name: Optional[str] = None) -> None:
         self.endpoint = endpoint.rstrip("/")
         self.index = index
+        self.model_name = model_name
+        self._api_key = os.getenv("OPENROUTER_API_KEY")
         # Shared client — populated lazily on first use.
         self._client: Optional[httpx.AsyncClient] = None
 
@@ -125,9 +134,15 @@ class LLMRouter:
         requests should arrive.
         """
         if self._client is None or self._client.is_closed:
+            headers = {}
+            if self._api_key:
+                headers["Authorization"] = f"Bearer {self._api_key}"
+                headers["HTTP-Referer"] = "https://router-llama.local"
+                headers["X-Title"] = "RouterLlama"
             self._client = httpx.AsyncClient(
                 timeout=_CLIENT_TIMEOUT,
                 limits=_CLIENT_LIMITS,
+                headers=headers,
             )
             logger.debug(
                 "LLMRouter[%d] created shared AsyncClient for %s",
@@ -217,7 +232,7 @@ class LLMRouter:
         that can be forwarded directly to the client via StreamingResponse.
         """
         payload: dict[str, Any] = {
-            "model": "default",  # llama-server ignores this but needs a value
+            "model": self.model_name or "default",  # OpenRouter requires actual model ID
             "messages": messages,
             "max_tokens": max_tokens,
             "temperature": temperature,
@@ -243,12 +258,21 @@ class LLMRouter:
         Handles the idle-shutdown wake-up cycle (try → wait → retry once).
         """
         client = self._get_client()
-        url = f"{self.endpoint}/v1/chat/completions"
+        if self.endpoint.rstrip("/").endswith("/api/v1"):
+            url = f"{self.endpoint}/chat/completions"
+        else:
+            url = f"{self.endpoint}/v1/chat/completions"
+
+        # DEBUG: Log the actual payload being sent
+        logger.info(f"[DEBUG] Sending to upstream: {payload}")
 
         for attempt in (1, 2):
             t0 = time.perf_counter()
             try:
                 response = await client.post(url, json=payload)
+
+                # DEBUG: Log the response status
+                logger.info(f"[DEBUG] Upstream response status: {response.status_code}")
 
                 # 503 = model still loading
                 if response.status_code == 503:
@@ -290,15 +314,28 @@ class LLMRouter:
                 httpx.ConnectError,
                 httpx.ReadError,
                 httpx.RemoteProtocolError,
+                httpx.HTTPStatusError,
             ) as exc:
-                if attempt == 1:
-                    logger.info(
-                        "llama-server [%s] connection error (%s) — waiting for server to start…",
-                        self.endpoint,
-                        exc,
-                    )
-                    await self._wait_until_ready(client)
-                    continue
+                # Log response body for 4xx errors to identify problematic fields
+                if isinstance(exc, httpx.HTTPStatusError):
+                    try:
+                        error_body = exc.response.text[:2000]
+                        logger.error(
+                            "[DEBUG] HTTP %d error body: %s",
+                            exc.response.status_code,
+                            error_body,
+                        )
+                    except Exception:
+                        pass
+                if isinstance(exc, (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError)):
+                    if attempt == 1:
+                        logger.info(
+                            "llama-server [%s] connection error (%s) — waiting for server to start…",
+                            self.endpoint,
+                            exc,
+                        )
+                        await self._wait_until_ready(client)
+                        continue
                 raise
 
         raise RuntimeError(f"_json_completions: exhausted retries for {self.endpoint}")
@@ -318,7 +355,10 @@ class LLMRouter:
         we wait for the server to be ready and retry once.
         """
         client = self._get_client()
-        url = f"{self.endpoint}/v1/chat/completions"
+        if self.endpoint.rstrip("/").endswith("/api/v1"):
+            url = f"{self.endpoint}/chat/completions"
+        else:
+            url = f"{self.endpoint}/v1/chat/completions"
 
         async def _attempt() -> httpx.Response:
             return await client.send(
@@ -373,15 +413,28 @@ class LLMRouter:
                 httpx.ConnectError,
                 httpx.ReadError,
                 httpx.RemoteProtocolError,
+                httpx.HTTPStatusError,
             ) as exc:
-                if attempt == 1:
-                    logger.info(
-                        "llama-server [%s] connection error (stream, %s) — waiting for server to start…",
-                        self.endpoint,
-                        exc,
-                    )
-                    await self._wait_until_ready(client)
-                    continue
+                # Log response body for 4xx errors to identify problematic fields
+                if isinstance(exc, httpx.HTTPStatusError):
+                    try:
+                        error_body = exc.response.text[:2000]
+                        logger.error(
+                            "[DEBUG] HTTP %d error body (stream): %s",
+                            exc.response.status_code,
+                            error_body,
+                        )
+                    except Exception:
+                        pass
+                if isinstance(exc, (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError)):
+                    if attempt == 1:
+                        logger.info(
+                            "llama-server [%s] connection error (stream, %s) — waiting for server to start…",
+                            self.endpoint,
+                            exc,
+                        )
+                        await self._wait_until_ready(client)
+                        continue
                 raise
 
         raise RuntimeError(
@@ -417,5 +470,6 @@ class LLMRouter:
         for i in range(1, 10):
             url = os.getenv(f"MODEL_ENDPOINT_{i}", "").strip()
             if url:
-                pool.append(cls(endpoint=url, index=i - 1))
+                model_name = os.getenv(f"MODEL_NAME_{i}", "").strip() or None
+                pool.append(cls(endpoint=url, index=i - 1, model_name=model_name))
         return pool

@@ -294,4 +294,4 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
 # Entry point is main.py (renamed from app.py) — avoids Python resolving "app"
 # as the app/ package instead of the module, which caused:
 #   "Attribute 'app' not found in module 'app'"
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--log-level", "info"]

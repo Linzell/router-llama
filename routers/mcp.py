@@ -37,11 +37,18 @@ def _get_skills(request: Request) -> list[dict[str, Any]]:
     try:
         skill_registry: Any = getattr(request.app.state, 'skill_registry', None)
         if skill_registry is None:
-            # Lazy load skills
+            # Lazy load skills on first MCP request only
             from tools.skills import load_all_skills
-            skill_registry = load_all_skills()
+            # Use settings to limit skills loaded (prevents huge prompts)
+            max_skills = getattr(request.app.state.settings, 'MAX_SKILLS_LOADED', 30)
+            allowlist_str = getattr(request.app.state.settings, 'SKILLS_ALLOWLIST', "")
+            allowlist = [p.strip() for p in allowlist_str.split(",") if p.strip()]
+            skill_registry = load_all_skills(max_skills=max_skills, allowlist=allowlist if allowlist else None)
             request.app.state.skill_registry = skill_registry
-        return skill_registry.get_tool_schemas()
+            logger.info("Lazy loaded %d skills (max: %d, allowlist: %d patterns)", len(skill_registry.get_all()), max_skills, len(allowlist))
+        # Return schemas with same limit
+        max_skills = getattr(request.app.state.settings, 'MAX_SKILLS_LOADED', 30)
+        return skill_registry.get_tool_schemas(limit=max_skills)
     except Exception as e:
         logger.error("get_skills error: %s", e)
         return []

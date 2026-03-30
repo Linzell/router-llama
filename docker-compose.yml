@@ -53,6 +53,10 @@ services:
             - qdrant-data:/qdrant/storage
         environment:
             - QDRANT__SERVICE__LOG_LEVEL=INFO
+            - QDRANT__SERVICE__API_KEY=${QDRANT_API_KEY:-}
+            - QDRANT__SERVICE__ENABLE_TLS=false
+        ports:
+            - '6333:6333'  # API + Dashboard (use API key to access)
         healthcheck:
             # Qdrant exposes a /readyz HTTP endpoint on port 6333.
             # We prefer curl over the raw TCP trick because it validates that
