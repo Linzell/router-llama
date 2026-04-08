@@ -86,3 +86,11 @@ Pillow>=10.0.0,<12.0.0
 #   pip install "paddleocr==2.7.3"
 #
 # then: pip install -r requirements.txt
+
+# ── Evaluation (optional) ─────────────────────────────────────────────────────
+# DeepEval: LLM-as-judge evaluation framework.  Used by tests/test_deepeval.py
+# for structured quality metrics (AnswerRelevancy, GEval).
+# NOT required for the built-in /v1/evaluate auto-eval (which uses raw prompts).
+# Install separately if you want to run the DeepEval test suite:
+#   pip install "deepeval>=2.0.0,<3.0.0"
+# deepeval>=2.0.0,<3.0.0

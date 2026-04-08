@@ -381,6 +381,40 @@ async def lifespan(app: FastAPI):
     if agent_registry is not None:
         configure_agent_execution(agent_registry, llm_pool, tool_registry, agent_routing_memory)
 
+    # ── AutoEvaluator ─────────────────────────────────────────────────────────
+    # Phase 3c: Automatic self-evaluation of recent conversations.
+    # Uses the local LLM as a judge to score exchanges on multiple dimensions.
+    # Runs every 4 hours (configurable), results stored in Qdrant for trends.
+    auto_evaluator = None
+    try:
+        from models.auto_eval import AutoEvaluator
+
+        embeddings = memory_manager._get_embeddings()
+        vector_dim = memory_manager._vector_dim(embeddings)
+
+        async def _eval_embed_text(text: str):
+            loop = asyncio.get_running_loop()
+            return await loop.run_in_executor(None, embeddings.embed_query, text)
+
+        auto_evaluator = AutoEvaluator(
+            qdrant_async=memory_manager._qdrant_async,
+            embed_fn=_eval_embed_text,
+            llm_pool=llm_pool,
+            redis_client=memory_manager.redis_client,
+            vector_dim=vector_dim,
+        )
+        await auto_evaluator.initialize()
+        await auto_evaluator.start_scheduler(
+            interval_seconds=3600 * 4,  # every 4 hours
+            initial_delay=300,          # 5 min after startup
+        )
+        print("✓ AutoEvaluator initialized (scheduler: every 4h, delay: 5min)")
+    except Exception as e:
+        print(f"  ✗ AutoEvaluator disabled — {e}")
+        auto_evaluator = None
+
+    app.state.auto_evaluator = auto_evaluator
+
     print(f"✓ {len(llm_pool)} model endpoint(s) registered")
     print(
         f"✓ Default model: [{settings.DEFAULT_MODEL}] → {endpoints[settings.DEFAULT_MODEL]}"
@@ -435,6 +469,10 @@ try:
     app.include_router(mcp_router, tags=["mcp"])
 except ImportError:
     pass
+
+# Auto-evaluation endpoints (Phase 3c)
+from routers.evaluation import router as eval_router
+app.include_router(eval_router, tags=["evaluation"])
 
 
 @app.get("/", tags=["meta"])
