@@ -617,6 +617,7 @@ async def openai_chat_completions(request: Request, body: OAIChatRequest) -> Any
     pool: list[LLMRouter] = request.app.state.llm_pool
     s = request.app.state.settings
     tool_registry: ToolRegistry = request.app.state.tool_registry
+    agent_registry = getattr(request.app.state, "agent_registry", None)
 
     # ── Bind client IP to async context for geolocation tool ─────────────────
     # X-Forwarded-For is trusted when the router sits behind a reverse proxy.
@@ -656,8 +657,28 @@ async def openai_chat_completions(request: Request, body: OAIChatRequest) -> Any
     # must remain unchanged.
     if not _is_tool_conversation(incoming):
         tool_snippet = tool_registry.build_system_prompt()
-        if tool_snippet and enriched and enriched[0]["role"] == "system":
-            enriched[0]["content"] += "\n\n" + tool_snippet
+        # Build agent snippet — list available sub-agents so the LLM knows
+        # it can delegate tasks to specialised agents via tool calls.
+        agent_snippet = ""
+        if agent_registry and agent_registry.get_all():
+            agent_lines = [
+                "Agents — delegate complex tasks to specialised sub-agents:"
+            ]
+            for agent in agent_registry.get_all():
+                agent_lines.append(
+                    f"- agent_{agent.name}: {agent.description[:120]}"
+                )
+            agent_lines.append(
+                "Call an agent with a clear task description. "
+                "The agent runs independently and returns its analysis."
+            )
+            agent_snippet = "\n".join(agent_lines)
+
+        combined_snippet = "\n\n".join(
+            s for s in (tool_snippet, agent_snippet) if s
+        )
+        if combined_snippet and enriched and enriched[0]["role"] == "system":
+            enriched[0]["content"] += "\n\n" + combined_snippet
 
     def _text_from(content) -> str:
         if isinstance(content, str):
@@ -694,7 +715,7 @@ async def openai_chat_completions(request: Request, body: OAIChatRequest) -> Any
     # execution pipeline (OpenCode, MCP clients, etc.) and the router must not
     # add tools the client cannot execute.
     client_sent_tools = bool((body.model_extra or {}).get("tools"))
-    extra_passthrough = inject_tools(extra_passthrough, tool_registry)
+    extra_passthrough = inject_tools(extra_passthrough, tool_registry, agent_registry)
     router_owns_tools = not client_sent_tools and "tools" in extra_passthrough
 
     logger.info(

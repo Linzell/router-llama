@@ -542,7 +542,7 @@ async def handle_tool_calls(
     return current_response, current_messages
 
 
-def should_inject_tools(request_body: dict[str, Any], tool_registry) -> bool:
+def should_inject_tools(request_body: dict[str, Any], tool_registry, agent_registry=None) -> bool:
     """Return True only when the router should inject and own tool execution.
 
     The router owns tool execution exclusively when the client sends NO tools.
@@ -553,13 +553,15 @@ def should_inject_tools(request_body: dict[str, Any], tool_registry) -> bool:
     False when any of:
     - Client already sent its own tools (client owns execution).
     - disable_tools: true is set by the caller.
-    - No tools are enabled in the registry.
+    - No tools are enabled in the registry and no agents are available.
     """
     if request_body.get("tools"):
         return False
     if request_body.get("disable_tools", False):
         return False
-    return bool(tool_registry.get_enabled_tools())
+    has_tools = bool(tool_registry.get_enabled_tools())
+    has_agents = bool(agent_registry and agent_registry.get_all())
+    return has_tools or has_agents
 
 
 def _merge_tool_lists(
@@ -580,29 +582,40 @@ def _merge_tool_lists(
     return merged
 
 
-def inject_tools(request_body: dict[str, Any], tool_registry) -> dict[str, Any]:
-    """Inject router tools into a bare request (no client tools).
+def inject_tools(request_body: dict[str, Any], tool_registry, agent_registry=None) -> dict[str, Any]:
+    """Inject router tools and agent tools into a bare request (no client tools).
 
     Behaviour:
     - Client already sent tools → return unchanged (client owns execution).
     - disable_tools=true → return unchanged.
-    - No enabled tools → return unchanged.
-    - Otherwise → inject router tools + set tool_choice=auto.
+    - No enabled tools and no agents → return unchanged.
+    - Otherwise → inject router tools + agent tools + set tool_choice=auto.
 
     The _merge_tool_lists helper is intentionally NOT used here.  Merging
     router tools into a client tool list would make the LLM call tools that
     only the router can execute, which the client cannot handle.
     """
-    if not should_inject_tools(request_body, tool_registry):
+    if not should_inject_tools(request_body, tool_registry, agent_registry):
         return request_body
 
     router_tools = tool_registry.get_enabled_tools_schema()
-    if not router_tools:
+
+    # Merge agent tool schemas (agent_<name> format)
+    agent_tools = []
+    if agent_registry:
+        agent_tools = agent_registry.get_tool_schemas()
+
+    all_tools = router_tools + agent_tools
+    if not all_tools:
         return request_body
 
     updated = request_body.copy()
-    updated["tools"] = router_tools
+    updated["tools"] = all_tools
     updated.setdefault("tool_choice", "auto")
 
-    logger.debug("inject_tools: injected %d router tools", len(router_tools))
+    logger.debug(
+        "inject_tools: injected %d router tools + %d agent tools",
+        len(router_tools),
+        len(agent_tools),
+    )
     return updated

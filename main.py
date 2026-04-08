@@ -257,8 +257,18 @@ async def lifespan(app: FastAPI):
     if tool_registry.get_enabled_tools():
         print(f"  Tools: {', '.join(tool_registry.get_enabled_tools())}")
 
-    # Load agents (OpenCode format) - lazy load only when needed
+    # Load agents (OpenCode format) - eagerly loaded for sub-agent dispatch
     agent_registry = None
+    try:
+        from tools.agents import create_default_agents
+        agent_registry = create_default_agents()
+        agent_names = [a.name for a in agent_registry.get_all()]
+        print(f"✓ AgentRegistry: {len(agent_names)} agents loaded")
+        if agent_names:
+            print(f"  Agents: {', '.join(agent_names)}")
+    except Exception as e:
+        print(f"  ✗ Agents disabled — failed to load: {e}")
+        agent_registry = None
 
     # Load skills (SKILL.md format) - lazy load only when needed
     # SKILLS_ENABLED=false skips loading entirely to save memory/time
@@ -335,6 +345,14 @@ async def lifespan(app: FastAPI):
     app.state.tool_registry = tool_registry
     app.state.agent_registry = agent_registry
     app.state.skill_registry = skill_registry
+
+    # ── Configure executors (wire module-level registries for dispatch) ────────
+    from tools.executors import configure_agent_execution, configure_skill_execution
+
+    if skill_registry is not None:
+        configure_skill_execution(skill_registry)
+    if agent_registry is not None:
+        configure_agent_execution(agent_registry, llm_pool)
 
     print(f"✓ {len(llm_pool)} model endpoint(s) registered")
     print(

@@ -773,6 +773,121 @@ async def execute_skill(skill_name: str, input: str, context: str = None) -> dic
         return {"success": False, "error": str(exc), "skill": skill_name}
 
 
+# ── Agent execution (sub-agent dispatch) ─────────────────────────────────────
+
+_agent_registry = None
+_agent_llm_pool = None
+
+
+def configure_agent_execution(registry, llm_pool) -> None:
+    """Configure agent execution with registry and LLM pool.
+
+    Must be called at startup so ``execute_agent()`` can spawn sub-LLM calls.
+
+    Args:
+        registry: AgentRegistry instance with loaded agents.
+        llm_pool: List of LLMRouter instances (same as app.state.llm_pool).
+    """
+    global _agent_registry, _agent_llm_pool
+    _agent_registry = registry
+    _agent_llm_pool = llm_pool
+    agent_names = [a.name for a in registry.get_all()]
+    logger.info(
+        "Agent execution configured with %d agents: %s",
+        len(agent_names),
+        ", ".join(agent_names),
+    )
+
+
+async def execute_agent(agent_name: str, task: str, context: str = None) -> dict[str, Any]:
+    """Execute a sub-agent by name.
+
+    Spawns a fresh, stateless LLM call using the agent's system prompt
+    (instructions from the markdown file) and the caller-provided task.
+    The sub-agent gets no conversation history — only the task + optional
+    context.  This keeps sub-agent calls isolated and prevents context bloat.
+
+    Args:
+        agent_name: Agent name (without the ``agent_`` prefix).
+        task: The task or question to delegate.
+        context: Optional additional context or constraints.
+
+    Returns:
+        Dict with ``success``, ``agent``, and ``response`` (or ``error``).
+    """
+    if _agent_registry is None or _agent_llm_pool is None:
+        return {"success": False, "error": "Agent execution not configured."}
+
+    agent = _agent_registry.get(agent_name)
+    if agent is None:
+        available = [a.name for a in _agent_registry.get_all()]
+        return {
+            "success": False,
+            "error": f"Unknown agent: {agent_name!r}",
+            "available_agents": available,
+        }
+
+    # Build messages: system prompt from agent instructions, user prompt from task
+    user_content = task
+    if context:
+        user_content = f"{task}\n\nAdditional context:\n{context}"
+
+    messages = [
+        {"role": "system", "content": agent.instructions},
+        {"role": "user", "content": user_content},
+    ]
+
+    # Pick the first available LLM from the pool
+    # (Phase 2 will add smarter model selection per agent)
+    if not _agent_llm_pool:
+        return {"success": False, "error": "No LLM endpoints available."}
+
+    llm = _agent_llm_pool[0]
+
+    try:
+        logger.info(
+            "Executing agent %r (temperature=%.1f) — task: %.100s",
+            agent_name,
+            agent.temperature,
+            task,
+        )
+        result = await llm.chat_completions(
+            messages,
+            max_tokens=2048,
+            temperature=agent.temperature,
+            stream=False,
+        )
+
+        # Extract the assistant's response
+        choices = result.get("choices", [])
+        if not choices:
+            return {
+                "success": False,
+                "error": "Agent LLM returned no choices.",
+                "agent": agent_name,
+            }
+
+        msg = choices[0].get("message", {})
+        content = msg.get("content") or msg.get("reasoning_content") or ""
+
+        logger.info(
+            "Agent %r completed — response length: %d chars",
+            agent_name,
+            len(content),
+        )
+
+        return {
+            "success": True,
+            "agent": agent_name,
+            "agent_description": agent.description,
+            "response": content,
+        }
+
+    except Exception as exc:
+        logger.error("execute_agent %s: %s", agent_name, exc)
+        return {"success": False, "error": str(exc), "agent": agent_name}
+
+
 async def execute_tool_call(
     tool_name: str, arguments: dict[str, Any]
 ) -> dict[str, Any]:
@@ -784,7 +899,14 @@ async def execute_tool_call(
         input_val = arguments.get("input", "")
         context = arguments.get("context")
         return await execute_skill(skill_name, input_val, context)
-    
+
+    # Handle agent tool calls (format: agent_<name>)
+    if tool_name.startswith("agent_"):
+        agent_name = tool_name[6:]
+        task = arguments.get("task", "")
+        context = arguments.get("context")
+        return await execute_agent(agent_name, task, context)
+
     if tool_name not in _EXECUTORS:
         logger.error("Unknown tool: %s", tool_name)
         return {"success": False, "error": f"Unknown tool: {tool_name!r}"}
