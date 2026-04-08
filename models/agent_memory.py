@@ -276,7 +276,6 @@ class AgentRoutingMemory:
                 "initialized": True,
                 "collection": _COLLECTION,
                 "points_count": info.points_count,
-                "vectors_count": info.vectors_count,
             }
         except Exception as exc:
             return {"initialized": True, "error": str(exc)}
