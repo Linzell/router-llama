@@ -232,6 +232,32 @@ async def lifespan(app: FastAPI):
     # Runs every hour (3600s). First run after 30s warm-up delay.
     await memory_manager.start_consolidation_scheduler(interval_seconds=3600)
 
+    # ── Agent Routing Memory ──────────────────────────────────────────────────
+    # Shares the same Qdrant instance and embedding model as conversation memory.
+    # Stores agent dispatch outcomes to bias future routing decisions.
+    agent_routing_memory = None
+    try:
+        from models.agent_memory import AgentRoutingMemory
+
+        embeddings = memory_manager._get_embeddings()
+        vector_dim = memory_manager._vector_dim(embeddings)
+
+        async def _embed_text(text: str):
+            loop = asyncio.get_running_loop()
+            return await loop.run_in_executor(None, embeddings.embed_query, text)
+
+        agent_routing_memory = AgentRoutingMemory(
+            qdrant_async=memory_manager._qdrant_async,
+            embed_fn=_embed_text,
+            vector_dim=vector_dim,
+        )
+        await agent_routing_memory.initialize()
+        stats = await agent_routing_memory.stats()
+        print(f"✓ AgentRoutingMemory: {stats.get('points_count', 0)} past outcomes")
+    except Exception as e:
+        print(f"  ✗ Agent routing memory disabled — {e}")
+        agent_routing_memory = None
+
     # ── CapabilityRegistry ────────────────────────────────────────────────────
     # Phase 1: every MODEL_ENDPOINT_N is registered as a CHAT endpoint.
     # Phase 3: set VISION_MODEL_ENDPOINT in .env to register a vision endpoint.
@@ -345,6 +371,7 @@ async def lifespan(app: FastAPI):
     app.state.tool_registry = tool_registry
     app.state.agent_registry = agent_registry
     app.state.skill_registry = skill_registry
+    app.state.agent_routing_memory = agent_routing_memory
 
     # ── Configure executors (wire module-level registries for dispatch) ────────
     from tools.executors import configure_agent_execution, configure_skill_execution
@@ -352,7 +379,7 @@ async def lifespan(app: FastAPI):
     if skill_registry is not None:
         configure_skill_execution(skill_registry)
     if agent_registry is not None:
-        configure_agent_execution(agent_registry, llm_pool, tool_registry)
+        configure_agent_execution(agent_registry, llm_pool, tool_registry, agent_routing_memory)
 
     print(f"✓ {len(llm_pool)} model endpoint(s) registered")
     print(

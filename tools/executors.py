@@ -8,6 +8,7 @@ returns a plain dict, and never raises (errors → {"success": false}).
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import os
@@ -779,10 +780,11 @@ async def execute_skill(skill_name: str, input: str, context: str = None) -> dic
 _agent_registry = None
 _agent_llm_pool = None
 _agent_tool_registry = None
+_agent_routing_memory = None  # AgentRoutingMemory instance (Phase 2b)
 _MAX_AGENT_TOOL_ITERATIONS = 5  # cap sub-agent tool-call loops
 
 
-def configure_agent_execution(registry, llm_pool, tool_registry=None) -> None:
+def configure_agent_execution(registry, llm_pool, tool_registry=None, routing_memory=None) -> None:
     """Configure agent execution with registry, LLM pool, and tool registry.
 
     Must be called at startup so ``execute_agent()`` can spawn sub-LLM calls.
@@ -791,16 +793,19 @@ def configure_agent_execution(registry, llm_pool, tool_registry=None) -> None:
         registry: AgentRegistry instance with loaded agents.
         llm_pool: List of LLMRouter instances (same as app.state.llm_pool).
         tool_registry: Optional ToolRegistry for scoping sub-agent tools.
+        routing_memory: Optional AgentRoutingMemory for storing dispatch outcomes.
     """
-    global _agent_registry, _agent_llm_pool, _agent_tool_registry
+    global _agent_registry, _agent_llm_pool, _agent_tool_registry, _agent_routing_memory
     _agent_registry = registry
     _agent_llm_pool = llm_pool
     _agent_tool_registry = tool_registry
+    _agent_routing_memory = routing_memory
     agent_names = [a.name for a in registry.get_all()]
     logger.info(
-        "Agent execution configured with %d agents: %s",
+        "Agent execution configured with %d agents: %s (routing_memory=%s)",
         len(agent_names),
         ", ".join(agent_names),
+        "enabled" if routing_memory else "disabled",
     )
 
 
@@ -977,6 +982,7 @@ async def execute_agent(agent_name: str, task: str, context: str = None) -> dict
         # ── Extract final text ────────────────────────────────────────────
         choices = result.get("choices", [])
         if not choices:
+            _store_routing_outcome(task, agent_name, False, 0, 0, context)
             return {
                 "success": False,
                 "error": "Agent LLM returned no choices.",
@@ -993,6 +999,8 @@ async def execute_agent(agent_name: str, task: str, context: str = None) -> dict
             iteration,
         )
 
+        _store_routing_outcome(task, agent_name, True, len(content), iteration, context)
+
         return {
             "success": True,
             "agent": agent_name,
@@ -1002,7 +1010,36 @@ async def execute_agent(agent_name: str, task: str, context: str = None) -> dict
 
     except Exception as exc:
         logger.error("execute_agent %s: %s", agent_name, exc)
+        _store_routing_outcome(task, agent_name, False, 0, 0, context)
         return {"success": False, "error": str(exc), "agent": agent_name}
+
+
+def _store_routing_outcome(
+    task: str,
+    agent_name: str,
+    success: bool,
+    response_length: int,
+    tool_iterations: int,
+    context: Optional[str],
+) -> None:
+    """Fire-and-forget: store agent dispatch outcome in routing memory."""
+    if _agent_routing_memory is None:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+        loop.create_task(
+            _agent_routing_memory.store_outcome(
+                task=task,
+                agent_name=agent_name,
+                success=success,
+                response_length=response_length,
+                tool_iterations=tool_iterations,
+                context=context,
+            )
+        )
+    except RuntimeError:
+        # No running event loop (shouldn't happen in production)
+        pass
 
 
 async def execute_tool_call(

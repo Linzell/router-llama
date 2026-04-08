@@ -674,8 +674,26 @@ async def openai_chat_completions(request: Request, body: OAIChatRequest) -> Any
             )
             agent_snippet = "\n".join(agent_lines)
 
+        # ── Routing hints from past agent dispatch outcomes ───────────────
+        routing_hint = ""
+        agent_routing_memory = getattr(request.app.state, "agent_routing_memory", None)
+        if agent_routing_memory and agent_registry and agent_registry.get_all():
+            # Extract user query for similarity search
+            _user_msgs = [
+                m["content"] if isinstance(m["content"], str) else " ".join(
+                    p.get("text", "") for p in m["content"] if p.get("type") == "text"
+                )
+                for m in incoming if m.get("role") == "user"
+            ]
+            _query = _user_msgs[-1] if _user_msgs else ""
+            if _query:
+                available = [a.name for a in agent_registry.get_all()]
+                routing_hint = await agent_routing_memory.get_routing_hint(
+                    _query, available
+                )
+
         combined_snippet = "\n\n".join(
-            s for s in (tool_snippet, agent_snippet) if s
+            s for s in (tool_snippet, agent_snippet, routing_hint) if s
         )
         if combined_snippet and enriched and enriched[0]["role"] == "system":
             enriched[0]["content"] += "\n\n" + combined_snippet
