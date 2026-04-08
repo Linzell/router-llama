@@ -16,6 +16,7 @@ from datetime import datetime, timedelta
 from typing import Any, Optional
 
 import httpx
+import json
 import pytz
 
 logger = logging.getLogger(__name__)
@@ -777,26 +778,52 @@ async def execute_skill(skill_name: str, input: str, context: str = None) -> dic
 
 _agent_registry = None
 _agent_llm_pool = None
+_agent_tool_registry = None
+_MAX_AGENT_TOOL_ITERATIONS = 5  # cap sub-agent tool-call loops
 
 
-def configure_agent_execution(registry, llm_pool) -> None:
-    """Configure agent execution with registry and LLM pool.
+def configure_agent_execution(registry, llm_pool, tool_registry=None) -> None:
+    """Configure agent execution with registry, LLM pool, and tool registry.
 
     Must be called at startup so ``execute_agent()`` can spawn sub-LLM calls.
 
     Args:
         registry: AgentRegistry instance with loaded agents.
         llm_pool: List of LLMRouter instances (same as app.state.llm_pool).
+        tool_registry: Optional ToolRegistry for scoping sub-agent tools.
     """
-    global _agent_registry, _agent_llm_pool
+    global _agent_registry, _agent_llm_pool, _agent_tool_registry
     _agent_registry = registry
     _agent_llm_pool = llm_pool
+    _agent_tool_registry = tool_registry
     agent_names = [a.name for a in registry.get_all()]
     logger.info(
         "Agent execution configured with %d agents: %s",
         len(agent_names),
         ", ".join(agent_names),
     )
+
+
+def _build_agent_tool_schemas(agent) -> list[dict[str, Any]]:
+    """Return OpenAI-format tool schemas scoped to *agent*.allowed_tools.
+
+    Rules:
+    - ``allowed_tools == []``  → no tools (analysis-only agent)
+    - ``allowed_tools == ['*']`` → all enabled tools from the tool registry
+    - otherwise → only the listed tool names
+
+    Falls back to an empty list when the tool registry is not configured.
+    """
+    if not agent.allowed_tools or _agent_tool_registry is None:
+        return []
+
+    if agent.allowed_tools == ["*"]:
+        return _agent_tool_registry.get_enabled_tools_schema()
+
+    # Filter: only schemas whose function.name is in the allow-list
+    all_schemas = _agent_tool_registry.get_enabled_tools_schema()
+    allowed = set(agent.allowed_tools)
+    return [s for s in all_schemas if s.get("function", {}).get("name") in allowed]
 
 
 async def execute_agent(agent_name: str, task: str, context: str = None) -> dict[str, Any]:
@@ -806,6 +833,12 @@ async def execute_agent(agent_name: str, task: str, context: str = None) -> dict
     (instructions from the markdown file) and the caller-provided task.
     The sub-agent gets no conversation history — only the task + optional
     context.  This keeps sub-agent calls isolated and prevents context bloat.
+
+    When the agent has ``allowed_tools``, the corresponding tool schemas are
+    injected into the sub-LLM call via the ``extra`` parameter.  If the
+    sub-agent responds with ``tool_calls``, this function executes them and
+    loops back (up to ``_MAX_AGENT_TOOL_ITERATIONS`` times) until the agent
+    produces a final text response.
 
     Args:
         agent_name: Agent name (without the ``agent_`` prefix).
@@ -832,33 +865,116 @@ async def execute_agent(agent_name: str, task: str, context: str = None) -> dict
     if context:
         user_content = f"{task}\n\nAdditional context:\n{context}"
 
-    messages = [
+    messages: list[dict[str, Any]] = [
         {"role": "system", "content": agent.instructions},
         {"role": "user", "content": user_content},
     ]
 
     # Pick the first available LLM from the pool
-    # (Phase 2 will add smarter model selection per agent)
     if not _agent_llm_pool:
         return {"success": False, "error": "No LLM endpoints available."}
 
     llm = _agent_llm_pool[0]
 
+    # Build scoped tool schemas for this agent
+    tool_schemas = _build_agent_tool_schemas(agent)
+    extra: dict[str, Any] | None = {"tools": tool_schemas} if tool_schemas else None
+
+    logger.info(
+        "Executing agent %r (temperature=%.1f, tools=%d) — task: %.100s",
+        agent_name,
+        agent.temperature,
+        len(tool_schemas),
+        task,
+    )
+
     try:
-        logger.info(
-            "Executing agent %r (temperature=%.1f) — task: %.100s",
-            agent_name,
-            agent.temperature,
-            task,
-        )
         result = await llm.chat_completions(
             messages,
             max_tokens=2048,
             temperature=agent.temperature,
             stream=False,
+            extra=extra,
         )
 
-        # Extract the assistant's response
+        # ── Sub-agent tool-call loop ──────────────────────────────────────
+        # If the sub-agent wants to call tools, execute them and re-query
+        # until it produces a final text response (or we hit the cap).
+        iteration = 0
+        while iteration < _MAX_AGENT_TOOL_ITERATIONS:
+            choices = result.get("choices", [])
+            if not choices:
+                break
+            msg = choices[0].get("message", {})
+            tool_calls = msg.get("tool_calls")
+            if not tool_calls:
+                break  # no more tool calls — done
+
+            iteration += 1
+            logger.info(
+                "Agent %r tool-call iteration %d — %d call(s)",
+                agent_name,
+                iteration,
+                len(tool_calls),
+            )
+
+            # Append the assistant message (with tool_calls) to the conversation
+            assistant_msg: dict[str, Any] = {"role": "assistant"}
+            if msg.get("content"):
+                assistant_msg["content"] = msg["content"]
+            assistant_msg["tool_calls"] = tool_calls
+            messages.append(assistant_msg)
+
+            # Execute each tool call and append results
+            for tc in tool_calls:
+                fn = tc.get("function", {})
+                tc_name = fn.get("name", "")
+                tc_id = tc.get("id", tc_name)
+
+                # Parse arguments (may be JSON string or already dict)
+                raw_args = fn.get("arguments", "{}")
+                if isinstance(raw_args, str):
+                    try:
+                        tc_args = json.loads(raw_args)
+                    except json.JSONDecodeError:
+                        tc_args = {}
+                else:
+                    tc_args = raw_args
+
+                # Only allow tools in the agent's scope
+                allowed_names = {s.get("function", {}).get("name") for s in tool_schemas}
+                if tc_name not in allowed_names:
+                    tool_result = {
+                        "success": False,
+                        "error": f"Tool {tc_name!r} not allowed for agent {agent_name!r}.",
+                    }
+                else:
+                    tool_result = await execute_tool_call(tc_name, tc_args)
+
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tc_id,
+                    "name": tc_name,
+                    "content": json.dumps(tool_result, ensure_ascii=False),
+                })
+
+            # Re-query the LLM with the updated conversation
+            result = await llm.chat_completions(
+                messages,
+                max_tokens=2048,
+                temperature=agent.temperature,
+                stream=False,
+                extra=extra,
+            )
+
+        if iteration >= _MAX_AGENT_TOOL_ITERATIONS:
+            logger.warning(
+                "Agent %r hit tool-call iteration cap (%d).",
+                agent_name,
+                _MAX_AGENT_TOOL_ITERATIONS,
+            )
+
+        # ── Extract final text ────────────────────────────────────────────
         choices = result.get("choices", [])
         if not choices:
             return {
@@ -871,9 +987,10 @@ async def execute_agent(agent_name: str, task: str, context: str = None) -> dict
         content = msg.get("content") or msg.get("reasoning_content") or ""
 
         logger.info(
-            "Agent %r completed — response length: %d chars",
+            "Agent %r completed — response length: %d chars, tool iterations: %d",
             agent_name,
             len(content),
+            iteration,
         )
 
         return {

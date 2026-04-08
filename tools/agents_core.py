@@ -25,10 +25,13 @@ class Agent:
     temperature: float = 0.1
     permission: dict[str, Any] = None
     instructions: str = ""
+    allowed_tools: list[str] = None  # tool names this agent can use; None = no tools
     
     def __post_init__(self):
         if self.permission is None:
             self.permission = {}
+        if self.allowed_tools is None:
+            self.allowed_tools = []
     
     def to_tool_schema(self) -> dict[str, Any]:
         """Generate OpenAI-compatible tool schema for this agent."""
@@ -85,7 +88,16 @@ class AgentRegistry:
 
 
 def parse_agent_md(file_path: Path) -> Optional[Agent]:
-    """Parse an agent from a markdown file with YAML frontmatter."""
+    """Parse an agent from a markdown file with YAML frontmatter.
+
+    Frontmatter fields:
+      - description: Agent description (required)
+      - mode: primary | subagent (default: subagent)
+      - temperature: float (default: 0.1)
+      - permission: dict of capability → allow/deny
+      - tools: comma-separated list of tool names this agent can use
+               Special value ``*`` means all tools.
+    """
     import re
     
     try:
@@ -99,21 +111,55 @@ def parse_agent_md(file_path: Path) -> Optional[Agent]:
         yaml_content = yaml_match.group(1)
         body = content[yaml_match.end():].strip()
         
-        # Parse frontmatter
-        frontmatter = {}
+        # Parse frontmatter — simple key:value with support for indented
+        # sub-keys (permission block).
+        frontmatter: dict[str, Any] = {}
+        permission: dict[str, str] = {}
+        current_dict_key: Optional[str] = None
+
         for line in yaml_content.split('\n'):
-            line = line.strip()
-            if ':' in line:
-                key, value = line.split(':', 1)
+            stripped = line.strip()
+            if not stripped or stripped.startswith('#'):
+                continue
+
+            # Detect indented sub-key (e.g. "  edit: deny" under "permission:")
+            if line.startswith((' ', '\t')) and current_dict_key and ':' in stripped:
+                sub_key, sub_val = stripped.split(':', 1)
+                permission[sub_key.strip()] = sub_val.strip().strip('"')
+                continue
+
+            if ':' in stripped:
+                key, value = stripped.split(':', 1)
                 key = key.strip()
                 value = value.strip().strip('"')
-                
-                # Handle permission dict
-                if key == 'permission' and value.startswith('{'):
-                    continue  # Skip complex dicts for now
-                
+
+                # Start of a dict block (value is empty → sub-keys follow)
+                if not value or value == '>':
+                    current_dict_key = key
+                    # Handle multi-line description (> block)
+                    if value == '>':
+                        frontmatter[key] = value
+                    continue
+                else:
+                    current_dict_key = None
+
                 frontmatter[key] = value
         
+        # Collect multi-line description if present
+        # The > indicator means the next indented lines form the description
+        if frontmatter.get('description') == '>':
+            desc_lines = []
+            in_desc = False
+            for line in yaml_content.split('\n'):
+                if in_desc:
+                    if line.startswith((' ', '\t')) and line.strip():
+                        desc_lines.append(line.strip())
+                    else:
+                        break
+                elif line.strip().startswith('description:') and '>' in line:
+                    in_desc = True
+            frontmatter['description'] = ' '.join(desc_lines)
+
         name = file_path.stem  # filename without extension
         description = frontmatter.get('description', '')
         mode = frontmatter.get('mode', 'subagent')
@@ -122,13 +168,24 @@ def parse_agent_md(file_path: Path) -> Optional[Agent]:
             temperature = float(frontmatter.get('temperature', 0.1))
         except (ValueError, TypeError):
             temperature = 0.1
+
+        # Parse allowed tools list
+        tools_str = frontmatter.get('tools', '').strip()
+        if tools_str == '*':
+            allowed_tools = ['*']  # sentinel: all tools
+        elif tools_str:
+            allowed_tools = [t.strip() for t in tools_str.split(',') if t.strip()]
+        else:
+            allowed_tools = []
         
         return Agent(
             name=name,
             description=description,
             mode=mode,
             temperature=temperature,
+            permission=permission,
             instructions=body,
+            allowed_tools=allowed_tools,
         )
         
     except Exception as exc:

@@ -352,7 +352,7 @@ async def lifespan(app: FastAPI):
     if skill_registry is not None:
         configure_skill_execution(skill_registry)
     if agent_registry is not None:
-        configure_agent_execution(agent_registry, llm_pool)
+        configure_agent_execution(agent_registry, llm_pool, tool_registry)
 
     print(f"✓ {len(llm_pool)} model endpoint(s) registered")
     print(
