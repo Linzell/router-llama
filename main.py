@@ -228,6 +228,9 @@ async def lifespan(app: FastAPI):
         llm=llm_pool[0] if llm_pool else None,
     )
     await memory_manager.initialize()
+    # Start background consolidation: prune decayed memories + promote insights.
+    # Runs every hour (3600s). First run after 30s warm-up delay.
+    await memory_manager.start_consolidation_scheduler(interval_seconds=3600)
 
     # ── CapabilityRegistry ────────────────────────────────────────────────────
     # Phase 1: every MODEL_ENDPOINT_N is registered as a CHAT endpoint.

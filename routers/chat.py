@@ -290,10 +290,8 @@ async def _build_messages(
     ]
     query = user_messages[-1] if user_messages else ""
 
-    history, memories, lessons = await asyncio.gather(
-        memory.get_short_term(session_id),
-        memory.search_long_term(query),
-        memory.get_relevant_lessons(query),
+    history, memories, lessons = await memory.build_context_messages(
+        session_id, query
     )
 
     if memories:
