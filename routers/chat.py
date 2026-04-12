@@ -85,6 +85,7 @@ from tools.context import set_request_context
 from routers.image_handler import resolve_image_content
 
 logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
 
 router = APIRouter()
 
@@ -97,11 +98,18 @@ YOUR CAPABILITIES:
 - Tools: available tools are provided automatically — use them when needed
 - Self-improvement: lessons from past mistakes are injected below as "Learned reminders"
 
-TOOL USE — MANDATORY FOR YOURSELF:
+TOOL USE — MANDATORY:
 - If you don't have certified/verified information → use a tool immediately
 - NEVER guess, estimate, or make up data when tools are available
-- In loops: after each tool call, re-evaluate if you have enough verified info. If not → call another tool
+- After each tool call, re-evaluate if you have enough verified info. If not → call another tool
 - Stop only when you have sufficient certified information to answer
+- ALWAYS prefer calling tools over guessing — this is your most important rule
+
+MEMORY CONTEXT WARNINGS:
+- Memory snippets below are from PAST conversations — they may be outdated
+- NEVER reference specific file paths, URLs, or code from memory without verifying they still exist
+- If memory mentions a file → verify it exists before acting on it
+- If you cannot verify something from memory → tell the user instead of assuming
 
 LEARNED REMINDERS:
 - Apply any "Learned reminders" section from memory below to your reasoning
@@ -294,19 +302,112 @@ async def _build_messages(
         session_id, query
     )
 
+    # ── Cap memory context to prevent system prompt bloat ─────────────
+    # When the system prompt grows too large, the LLM's attention to tool
+    # definitions (injected AFTER memory) degrades — causing missed tool
+    # calls.  Cap total memory context at ~2000 chars, truncating
+    # individual snippets and dropping lowest-priority ones if needed.
+    _MAX_MEMORY_CHARS = 2000
+    _MAX_LESSON_CHARS = 800
+    _MAX_SNIPPET_CHARS = 400
+
     if memories:
-        joined = "\n".join(f"- {m}" for m in memories)
-        system_content += "\n\nRelevant context from previous conversations:\n" + joined
+        # Truncate individual snippets and cap total size
+        truncated_memories: list[str] = []
+        total_chars = 0
+        for m in memories:
+            snippet = m[:_MAX_SNIPPET_CHARS] + "…" if len(m) > _MAX_SNIPPET_CHARS else m
+            if total_chars + len(snippet) > _MAX_MEMORY_CHARS:
+                break
+            truncated_memories.append(snippet)
+            total_chars += len(snippet)
+        if truncated_memories:
+            joined = "\n".join(f"- {m}" for m in truncated_memories)
+            system_content += "\n\nRelevant context from previous conversations:\n" + joined
 
     if lessons:
-        joined = "\n".join(f"- {l}" for l in lessons)
-        system_content += "\n\nLearned reminders (apply when relevant):\n" + joined
+        truncated_lessons: list[str] = []
+        total_chars = 0
+        for l in lessons:
+            snippet = l[:_MAX_SNIPPET_CHARS] + "…" if len(l) > _MAX_SNIPPET_CHARS else l
+            if total_chars + len(snippet) > _MAX_LESSON_CHARS:
+                break
+            truncated_lessons.append(snippet)
+            total_chars += len(snippet)
+        if truncated_lessons:
+            joined = "\n".join(f"- {l}" for l in truncated_lessons)
+            system_content += "\n\nLearned reminders (apply when relevant):\n" + joined
 
     enriched: list[dict] = [{"role": "system", "content": system_content}]
     enriched.extend(history)
     enriched.extend(non_system)
 
+    # Log system prompt size for debugging context overflow issues
+    logger.debug(
+        "system_prompt_size=%d chars (session=%s, memories=%d, lessons=%d)",
+        len(system_content), session_id, len(memories), len(lessons),
+    )
+
     return enriched, memories
+
+
+async def _eval_hook(
+    request: Request,
+    session_id: str,
+    user_content: str,
+    assistant_content: str,
+    *,
+    tool_calls_made: Optional[list[dict]] = None,
+    tools_available: Optional[list[dict]] = None,
+    tool_results: Optional[list[dict]] = None,
+    memory_context: str = "",
+    lessons_context: str = "",
+    system_prompt: str = "",
+) -> None:
+    """
+    Fire-and-forget real-time evaluation using the DAG EvalGraph.
+
+    Called via asyncio.create_task() so it never blocks the response.
+    Silently skips if the evaluator is not initialized or exchange is trivial.
+    """
+    try:
+        evaluator = getattr(request.app.state, "auto_evaluator", None)
+        if evaluator is None:
+            return
+        # Only evaluate non-trivial exchanges
+        if not user_content or not assistant_content:
+            return
+        if len(assistant_content.strip()) < 10:
+            return
+
+        # Import here to avoid circular imports at module level
+        from models.eval_graph import EvalExchange
+
+        exchange = EvalExchange(
+            user_message=user_content,
+            assistant_message=assistant_content,
+            session_id=session_id,
+            tool_calls_made=tool_calls_made or [],
+            tools_available=tools_available or [],
+            tool_results=tool_results or [],
+            memory_context=memory_context,
+            lessons_context=lessons_context,
+            system_prompt=system_prompt,
+        )
+
+        # Check if evaluator supports rich evaluation (GraphEvaluator)
+        if hasattr(evaluator, "evaluate_exchange_rich"):
+            result = await evaluator.evaluate_exchange_rich(exchange)
+            logger.info(
+                "EvalGraph: real-time eval — session=%s verdict=%s score=%.2f (%dms)",
+                session_id[:12],
+                result.overall_verdict.value if hasattr(result.overall_verdict, 'value') else result.overall_verdict,
+                result.overall_score,
+                result.total_duration_ms,
+            )
+        # else: old AutoEvaluator — skip real-time (it uses batch mode)
+    except Exception as exc:
+        logger.warning("Eval hook error (non-critical): %s", exc)
 
 
 async def _persist(
@@ -378,6 +479,11 @@ async def _stream_with_memory(
     session_id: str,
     user_content: str,
     cost_per_m: Optional[tuple[float, float, str]] = None,
+    *,
+    request: Optional[Request] = None,
+    tools_available: Optional[list[dict]] = None,
+    memory_context: str = "",
+    system_prompt: str = "",
 ) -> AsyncIterator[bytes]:
     """
     Wrap a raw SSE byte iterator so that:
@@ -428,6 +534,16 @@ async def _stream_with_memory(
                     asyncio.create_task(
                         _persist(memory, session_id, user_content, final_content)
                     )
+                    # Real-time DAG evaluation (also fire-and-forget).
+                    if request is not None:
+                        asyncio.create_task(
+                            _eval_hook(
+                                request, session_id, user_content, final_content,
+                                tools_available=tools_available or [],
+                                memory_context=memory_context,
+                                system_prompt=system_prompt,
+                            )
+                        )
                 # Log cost server-side — do NOT emit a custom SSE event here.
                 # OpenCode / Vercel AI SDK validates every chunk against the strict
                 # OpenAI ChatCompletionChunk schema; an extra chunk without "choices"
@@ -698,6 +814,20 @@ async def openai_chat_completions(request: Request, body: OAIChatRequest) -> Any
         if combined_snippet and enriched and enriched[0]["role"] == "system":
             enriched[0]["content"] += "\n\n" + combined_snippet
 
+        # Log final system prompt size — large values correlate with missed tool calls
+        sys_size = len(enriched[0]["content"])
+        if sys_size > 4000:
+            logger.warning(
+                "[prompt] system prompt very large: %d chars (session=%s) — "
+                "may degrade tool call reliability",
+                sys_size, session_id,
+            )
+        else:
+            logger.debug(
+                "[prompt] system prompt: %d chars (session=%s)",
+                sys_size, session_id,
+            )
+
     def _text_from(content) -> str:
         if isinstance(content, str):
             return content
@@ -814,6 +944,10 @@ async def openai_chat_completions(request: Request, body: OAIChatRequest) -> Any
                     s.COST_OUTPUT_PER_M_TOKENS,
                     s.COST_CURRENCY,
                 ),
+                request=request,
+                tools_available=extra_passthrough.get("tools", []),
+                memory_context="\n".join(memories) if memories else "",
+                system_prompt=enriched[0].get("content", "") if enriched else "",
             ),
             media_type="text/event-stream",
             headers={
@@ -888,6 +1022,20 @@ async def openai_chat_completions(request: Request, body: OAIChatRequest) -> Any
                 asyncio.create_task(
                     _persist(memory, session_id, user_content, final_text)
                 )
+                # Real-time DAG evaluation (fire-and-forget)
+                _tool_results = [
+                    m for m in tool_exec_messages if m.get("role") == "tool"
+                ]
+                asyncio.create_task(
+                    _eval_hook(
+                        request, session_id, user_content, final_text,
+                        tool_calls_made=final_msg.get("tool_calls", []),
+                        tools_available=extra_passthrough.get("tools", []),
+                        tool_results=_tool_results,
+                        memory_context="\n".join(memories) if memories else "",
+                        system_prompt=enriched[0].get("content", "") if enriched else "",
+                    )
+                )
             _tool_sse_headers: dict[str, str] = {
                 "Cache-Control": "no-cache",
                 "Connection": "keep-alive",
@@ -919,6 +1067,14 @@ async def openai_chat_completions(request: Request, body: OAIChatRequest) -> Any
         txt = _extract_content(msg)
         if user_content and txt and not msg.get("tool_calls"):
             asyncio.create_task(_persist(memory, session_id, user_content, txt))
+            asyncio.create_task(
+                _eval_hook(
+                    request, session_id, user_content, txt,
+                    tools_available=extra_passthrough.get("tools", []),
+                    memory_context="\n".join(memories) if memories else "",
+                    system_prompt=enriched[0].get("content", "") if enriched else "",
+                )
+            )
         _sse_headers: dict[str, str] = {
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
@@ -975,6 +1131,16 @@ async def openai_chat_completions(request: Request, body: OAIChatRequest) -> Any
                     assistant_text,
                     messages=enriched,
                     response=data,
+                )
+            )
+            # Real-time DAG evaluation (fire-and-forget)
+            asyncio.create_task(
+                _eval_hook(
+                    request, session_id, user_content, assistant_text,
+                    tool_calls_made=message.get("tool_calls", []),
+                    tools_available=extra_passthrough.get("tools", []),
+                    memory_context="\n".join(memories) if memories else "",
+                    system_prompt=enriched[0].get("content", "") if enriched else "",
                 )
             )
 
@@ -1137,6 +1303,13 @@ async def chat(request: Request, body: ChatRequest) -> ChatResponse:
 
     assistant_text = _extract_content(data["choices"][0]["message"])
     asyncio.create_task(_persist(memory, session_id, body.message, assistant_text))
+    asyncio.create_task(
+        _eval_hook(
+            request, session_id, body.message, assistant_text,
+            memory_context="\n".join(memories) if memories else "",
+            system_prompt=enriched[0].get("content", "") if enriched else "",
+        )
+    )
 
     return ChatResponse(
         id=data.get("id", f"chatcmpl-{uuid.uuid4().hex[:8]}"),

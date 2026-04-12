@@ -48,6 +48,9 @@ htmlcov/
 *.swo
 *.bak
 
+# DeepEval telemetry
+.deepeval/
+
 # Environment — never commit real secrets; .env.example IS committed as a template
 .env
 .build.env

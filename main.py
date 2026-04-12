@@ -196,6 +196,16 @@ async def lifespan(app: FastAPI):
     Routers access them via request.app.state.memory / .llm_pool / .settings
     and the new .capability_registry / .ocr singletons.
     """
+    # Configure root logger so all application loggers (chat, eval, tools, …)
+    # inherit INFO level.  uvicorn --log-level only sets its own loggers.
+    import logging as _logging
+    _logging.basicConfig(
+        level=_logging.INFO,
+        format="[%(asctime)s] [%(levelname)8s] %(name)s:%(lineno)d - %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+        force=True,
+    )
+
     endpoints = settings.model_endpoints
     model_names = settings.model_names
     if not endpoints:
@@ -381,13 +391,26 @@ async def lifespan(app: FastAPI):
     if agent_registry is not None:
         configure_agent_execution(agent_registry, llm_pool, tool_registry, agent_routing_memory)
 
-    # ── AutoEvaluator ─────────────────────────────────────────────────────────
-    # Phase 3c: Automatic self-evaluation of recent conversations.
-    # Uses the local LLM as a judge to score exchanges on multiple dimensions.
-    # Runs every 4 hours (configurable), results stored in Qdrant for trends.
+    # ── DAG EvalGraph — Multi-Model Evaluation System ────────────────────────
+    # Replaces the old monolithic AutoEvaluator with a DAG-based multi-model
+    # evaluation graph.  Uses the local Qwen model (llm_pool[0]) as the
+    # evaluation judge — separate from the chat model (MiniMax) to avoid
+    # self-judging bias.
+    #
+    # Architecture:
+    #   Layer 1 (parallel): ToolCorrectness, HallucinationDetection, MemoryCoherence
+    #   Layer 2 (depends on L1): ResponseQuality (G-Eval), ToolUsageAppropriateness
+    #   Layer 3: Weighted aggregation → Qdrant storage
+    #
+    # The GraphEvaluator provides the same interface as AutoEvaluator:
+    #   - evaluate_recent()    → batch eval from Redis
+    #   - get_trends(days)     → score trends from Qdrant
+    #   - start_scheduler()    → periodic background evaluation
+    #   - stats()              → collection info
+    # Plus a new real-time hook: evaluate_exchange_rich(EvalExchange)
     auto_evaluator = None
     try:
-        from models.auto_eval import AutoEvaluator
+        from models.eval_graph import GraphEvaluator
 
         embeddings = memory_manager._get_embeddings()
         vector_dim = memory_manager._vector_dim(embeddings)
@@ -396,7 +419,7 @@ async def lifespan(app: FastAPI):
             loop = asyncio.get_running_loop()
             return await loop.run_in_executor(None, embeddings.embed_query, text)
 
-        auto_evaluator = AutoEvaluator(
+        auto_evaluator = GraphEvaluator(
             qdrant_async=memory_manager._qdrant_async,
             embed_fn=_eval_embed_text,
             llm_pool=llm_pool,
@@ -408,10 +431,33 @@ async def lifespan(app: FastAPI):
             interval_seconds=3600 * 4,  # every 4 hours
             initial_delay=300,          # 5 min after startup
         )
-        print("✓ AutoEvaluator initialized (scheduler: every 4h, delay: 5min)")
+        print(
+            f"✓ EvalGraph (DAG v1) initialized — "
+            f"eval model: {auto_evaluator._graph.eval_model_name}, "
+            f"nodes: {[n.name for n in auto_evaluator._graph._nodes]}, "
+            f"scheduler: every 4h, delay: 5min"
+        )
     except Exception as e:
-        print(f"  ✗ AutoEvaluator disabled — {e}")
-        auto_evaluator = None
+        # Fallback to old AutoEvaluator if DAG fails to load
+        try:
+            from models.auto_eval import AutoEvaluator
+
+            auto_evaluator = AutoEvaluator(
+                qdrant_async=memory_manager._qdrant_async,
+                embed_fn=_eval_embed_text,
+                llm_pool=llm_pool,
+                redis_client=memory_manager.redis_client,
+                vector_dim=vector_dim,
+            )
+            await auto_evaluator.initialize()
+            await auto_evaluator.start_scheduler(
+                interval_seconds=3600 * 4,
+                initial_delay=300,
+            )
+            print(f"✓ AutoEvaluator (legacy) initialized — DAG failed: {e}")
+        except Exception as e2:
+            print(f"  ✗ Evaluator disabled — DAG: {e}, Legacy: {e2}")
+            auto_evaluator = None
 
     app.state.auto_evaluator = auto_evaluator
 

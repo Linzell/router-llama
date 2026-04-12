@@ -755,6 +755,9 @@ Only return true if they genuinely conflict (e.g. different values for the same 
           2. Cross-encoder rerank → score by relevance
           3. Boost scores by current memory strength (decayed)
           4. Track access on returned memories (extends half-life)
+
+        Applies a minimum relevance threshold so irrelevant/stale memories
+        from unrelated past conversations are NOT injected into context.
         """
         if self.vector_store is None:
             return []
@@ -763,24 +766,46 @@ Only return true if they genuinely conflict (e.g. different values for the same 
             loop = asyncio.get_running_loop()
             if RERANKER_ENABLED:
                 fetch_k = k * RERANKER_FETCH_MULTIPLIER
-                docs = await loop.run_in_executor(
-                    None, self.vector_store.similarity_search, query, fetch_k
+                docs_and_scores = await loop.run_in_executor(
+                    None, self.vector_store.similarity_search_with_score, query, fetch_k
                 )
+                # Filter by minimum similarity score BEFORE reranking.
+                # This prevents injecting completely irrelevant memories that
+                # happen to be the "closest" in a sparse vector space.
+                MIN_SIMILARITY_SCORE = 0.35
+                filtered = [
+                    (doc, score) for doc, score in docs_and_scores
+                    if score >= MIN_SIMILARITY_SCORE
+                ]
+                if not filtered:
+                    logger.debug(
+                        "search_long_term: all %d candidates below threshold %.2f",
+                        len(docs_and_scores), MIN_SIMILARITY_SCORE,
+                    )
+                    return []
+                docs = [doc for doc, _ in filtered]
                 candidates = [d.page_content for d in docs]
                 results = await self._rerank(query, candidates, k)
             else:
-                docs = await loop.run_in_executor(
-                    None, self.vector_store.similarity_search, query, k
+                docs_and_scores = await loop.run_in_executor(
+                    None, self.vector_store.similarity_search_with_score, query, k
                 )
+                MIN_SIMILARITY_SCORE = 0.35
+                filtered = [
+                    (doc, score) for doc, score in docs_and_scores
+                    if score >= MIN_SIMILARITY_SCORE
+                ]
+                docs = [doc for doc, _ in filtered]
                 results = [d.page_content for d in docs]
 
             # Track access on returned docs to strengthen memories
             asyncio.create_task(self._strengthen_on_retrieval(docs[:k]))
 
             logger.debug(
-                "search_long_term: %.0fms → %d results",
+                "search_long_term: %.0fms → %d results (filtered from %d candidates)",
                 (time.perf_counter() - t0) * 1000,
                 len(results),
+                len(docs_and_scores) if 'docs_and_scores' in dir() else 0,
             )
             return results
         except Exception as exc:
@@ -1017,20 +1042,27 @@ Return only JSON like: [{{"type": "name", "value": "Charlie", "confidence": 0.9}
             logger.warning("Failed to store lesson: %s", exc)
 
     async def get_relevant_lessons(self, query: str, k: int = 3) -> list[str]:
-        """Retrieve relevant lessons, filtered by current strength."""
+        """Retrieve relevant lessons, filtered by current strength and relevance score."""
         if self._lessons_vector_store is None:
             return []
         try:
             loop = asyncio.get_running_loop()
-            docs = await loop.run_in_executor(
+            docs_and_scores = await loop.run_in_executor(
                 None,
-                self._lessons_vector_store.similarity_search,
-                query, k * 2,  # fetch extra, filter by strength
+                self._lessons_vector_store.similarity_search_with_score,
+                query, k * 2,  # fetch extra, filter by strength + relevance
             )
 
-            # Filter by strength and return
+            # Filter by minimum relevance score
+            MIN_LESSON_SCORE = 0.40
+            filtered = [
+                (d, score) for d, score in docs_and_scores
+                if score >= MIN_LESSON_SCORE
+            ]
+
+            # Further filter by strength and return
             results = []
-            for d in docs:
+            for d, score in filtered:
                 if len(results) >= k:
                     break
                 # Check if memory is still strong enough
@@ -1320,12 +1352,19 @@ Return JSON: {{"insight": "the insight text", "summary": "brief one-line summary
 
         try:
             loop = asyncio.get_running_loop()
-            docs = await loop.run_in_executor(
-                None, self._insights_vector_store.similarity_search, query, k
+            docs_and_scores = await loop.run_in_executor(
+                None, self._insights_vector_store.similarity_search_with_score, query, k
             )
 
+            # Filter by minimum relevance to avoid injecting stale insights
+            MIN_INSIGHT_SCORE = 0.40
+            filtered = [
+                (doc, score) for doc, score in docs_and_scores
+                if score >= MIN_INSIGHT_SCORE
+            ]
+
             # Track access on insights
-            for doc in docs:
+            for doc, _ in filtered:
                 if hasattr(doc, "metadata") and doc.metadata:
                     point_id = doc.metadata.get("id")
                     if point_id:
@@ -1338,7 +1377,7 @@ Return JSON: {{"insight": "the insight text", "summary": "brief one-line summary
                         except Exception:
                             pass
 
-            return [d.page_content for d in docs]
+            return [doc.page_content for doc, _ in filtered]
         except Exception as exc:
             logger.debug("Insight search failed: %s", exc)
             return []
