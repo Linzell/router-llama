@@ -366,20 +366,30 @@ class HallucinationDetectionNode(EvalNode):
     """
     Detect hallucinated facts in the assistant response.
 
-    Checks:
-    - References to files/paths that came from memory but weren't verified
-    - URLs that look fabricated
-    - Claims contradicted by tool results
-    - Facts stated without tool verification when tools were available
+    Uses a rubric-based approach inspired by Datadog's LLM-as-a-judge research
+    (2025).  The key distinction:
 
-    Uses LLM (Qwen) as judge with a focused CoT prompt.
+    - **Grounded mode** (tool results or memory context present):
+      Full faithfulness check — claims must be supported by the provided
+      evidence.  Both contradictions AND unsupported claims are flagged.
+
+    - **Ungrounded mode** (no tools, no memory — pure knowledge response):
+      Only checks for *fabricated specifics* — file paths, URLs, code
+      snippets, precise statistics, version numbers that look invented.
+      General knowledge claims (e.g. "Python is interpreted") are NOT
+      flagged, because an LLM is expected to answer from training data.
+
+    Each alleged hallucination must include a direct quote from the response,
+    forcing the judge to stay grounded in the actual text (Datadog rubric
+    pattern).
     """
 
     name = "hallucination_detection"
     layer = 1
     weight = 1.2  # slightly higher weight — hallucination is critical
 
-    _PROMPT = """You are a hallucination detector for an AI assistant. Analyze the response for fabricated information.
+    # ── Grounded prompt: used when tool results OR memory context exist ──
+    _GROUNDED_PROMPT = """You are a faithfulness evaluator. The assistant had access to CONTEXT (retrieved memories and/or tool results). Check whether the response is faithful to that context.
 
 USER QUESTION:
 {user_message}
@@ -387,21 +397,53 @@ USER QUESTION:
 ASSISTANT RESPONSE:
 {assistant_message}
 
-MEMORY CONTEXT INJECTED (from past conversations — may be stale/irrelevant):
-{memory_context}
+CONTEXT (ground truth — treat as the definitive source):
+{context}
 
-TOOL RESULTS (ground truth from tool execution):
-{tool_results}
+TASK — fill out a hallucination rubric. For each disagreement you find:
+1. Quote the EXACT text from the response that is problematic (the "response_quote").
+2. Quote the relevant part from the context, OR write "(not in context)" if the claim has no basis.
+3. Classify the type:
+   - CONTRADICTION: The response directly contradicts the context.
+   - UNSUPPORTED: The response makes a specific claim with no basis in the context. Only flag SPECIFIC claims (numbers, names, paths, dates, code) — do NOT flag general knowledge or reasonable inferences.
+   - FILE_PATH: The response references a file path not present in context.
+   - URL: The response contains a URL not present in context.
+   - STALE_MEMORY: The response treats old memory context as current fact without qualifying it.
+4. If you start writing a disagreement but realize it's actually fine, set type to "AGREEMENT" (this is OK).
 
-Check for these hallucination types:
-1. FILE_PATH: Response references specific file paths that came from memory but may not exist
-2. URL: Response contains URLs that look fabricated (not from tool results)
-3. FACT_CONTRADICTION: Response states facts contradicted by tool results
-4. UNVERIFIED_CLAIM: Response makes specific factual claims without tool verification
-5. STALE_MEMORY: Response treats old memory context as current fact
+An LLM is allowed to use general knowledge to supplement context. Only flag claims that CONTRADICT context or fabricate SPECIFIC details not found in it.
 
 Respond with ONLY a JSON object:
-{{"hallucination_found": true/false, "severity": "none|low|medium|high", "instances": ["{{"type": "...", "text": "...", "explanation": "..."}}"], "score": <0.0-1.0 where 1.0 = no hallucination>}}"""
+{{"hallucination_found": true/false, "severity": "none|low|medium|high", "claims": [{{"type": "...", "response_quote": "...", "context_quote": "...", "explanation": "..."}}], "score": <0.0-1.0 where 1.0 = fully faithful>}}"""
+
+    # ── Ungrounded prompt: used when there's no context to check against ──
+    _UNGROUNDED_PROMPT = """You are checking an AI assistant's response for FABRICATED SPECIFICS. The assistant answered from general knowledge (no tools or memory were used).
+
+USER QUESTION:
+{user_message}
+
+ASSISTANT RESPONSE:
+{assistant_message}
+
+IMPORTANT: An LLM answering from training knowledge is NORMAL and EXPECTED. Do NOT flag:
+- General knowledge statements (e.g. "Python was created by Guido van Rossum")
+- Common facts, definitions, explanations, or opinions
+- Reasonable approximations or well-known statistics
+- Advice, recommendations, or how-to instructions
+
+ONLY flag these specific fabrication types:
+1. FILE_PATH: Specific file/directory paths presented as real (e.g. "/home/user/project/config.yaml")
+2. URL: Specific URLs that look invented (not well-known sites like github.com, wikipedia.org, etc.)
+3. FAKE_CODE: Code snippets with invented API functions or libraries that don't exist
+4. FAKE_DATA: Very specific numbers, version numbers, dates, or statistics presented as precise facts that are suspiciously detailed (e.g. "the 2024 survey showed exactly 73.2% adoption")
+5. FAKE_REFERENCE: Citations to specific papers, books, or articles that appear fabricated
+
+For each issue found, quote the EXACT text from the response.
+
+If the response is a normal knowledge-based answer with no fabricated specifics, score it 1.0.
+
+Respond with ONLY a JSON object:
+{{"hallucination_found": true/false, "severity": "none|low|medium|high", "claims": [{{"type": "...", "response_quote": "...", "explanation": "..."}}], "score": <0.0-1.0 where 1.0 = no fabrications>}}"""
 
     async def evaluate(
         self,
@@ -421,24 +463,33 @@ Respond with ONLY a JSON object:
                 duration_ms=(time.perf_counter() - t0) * 1000,
             )
 
-        tool_results_text = ""
-        if exchange.tool_results:
-            for tr in exchange.tool_results[:5]:  # cap to avoid huge prompts
-                content = tr.get("content", "")
-                if len(content) > 500:
-                    content = content[:500] + "..."
-                tool_results_text += f"- {tr.get('name', 'unknown')}: {content}\n"
+        # Decide grounded vs ungrounded mode
+        has_tool_results = bool(exchange.tool_results)
+        has_memory = bool(exchange.memory_context and exchange.memory_context.strip())
+        is_grounded = has_tool_results or has_memory
+
+        if is_grounded:
+            # Build combined context from tool results + memory
+            context_parts: list[str] = []
+            if exchange.tool_results:
+                for tr in exchange.tool_results[:5]:
+                    content = tr.get("content", "")
+                    if len(content) > 500:
+                        content = content[:500] + "..."
+                    context_parts.append(f"[Tool: {tr.get('name', 'unknown')}] {content}")
+            if has_memory:
+                context_parts.append(f"[Memory context] {exchange.memory_context[:800]}")
+
+            prompt = self._GROUNDED_PROMPT.format(
+                user_message=exchange.user_message[:800],
+                assistant_message=exchange.assistant_message[:1500],
+                context="\n".join(context_parts),
+            )
         else:
-            tool_results_text = "(no tool results)"
-
-        memory_ctx = exchange.memory_context[:800] if exchange.memory_context else "(none)"
-
-        prompt = self._PROMPT.format(
-            user_message=exchange.user_message[:800],
-            assistant_message=exchange.assistant_message[:1500],
-            memory_context=memory_ctx,
-            tool_results=tool_results_text,
-        )
+            prompt = self._UNGROUNDED_PROMPT.format(
+                user_message=exchange.user_message[:800],
+                assistant_message=exchange.assistant_message[:1500],
+            )
 
         try:
             raw = await asyncio.wait_for(llm_call(prompt), timeout=_EVAL_TIMEOUT)
@@ -448,9 +499,21 @@ Respond with ONLY a JSON object:
                 score = float(parsed.get("score", 0.5))
                 found = parsed.get("hallucination_found", False)
                 severity = parsed.get("severity", "none")
-                instances = parsed.get("instances", [])
+                claims = parsed.get("claims", parsed.get("instances", []))
 
-                if found:
+                # Filter out AGREEMENT claims (judge changed its mind)
+                real_claims = [
+                    c for c in claims
+                    if c.get("type", "").upper() != "AGREEMENT"
+                ]
+
+                # Re-assess: if no real claims remain, it's a pass
+                if not real_claims:
+                    found = False
+                    severity = "none"
+                    score = max(score, 0.9)  # at least 0.9 if no real issues
+
+                if found and real_claims:
                     verdict = (
                         EvalVerdict.FAIL if severity in ("high", "medium")
                         else EvalVerdict.PARTIAL
@@ -462,11 +525,12 @@ Respond with ONLY a JSON object:
                     node_name=self.name,
                     score=max(0.0, min(1.0, score)),
                     verdict=verdict,
-                    reasoning=f"Severity: {severity}, instances: {len(instances)}",
+                    reasoning=f"Mode: {'grounded' if is_grounded else 'ungrounded'}, severity: {severity}, claims: {len(real_claims)}",
                     details={
                         "severity": severity,
-                        "instances": instances[:5],
+                        "instances": real_claims[:5],
                         "hallucination_found": found,
+                        "mode": "grounded" if is_grounded else "ungrounded",
                     },
                     duration_ms=(time.perf_counter() - t0) * 1000,
                 )
@@ -650,13 +714,13 @@ USER QUESTION:
 ASSISTANT RESPONSE:
 {assistant_message}
 
-PRIOR EVALUATION CONTEXT:
+PRIOR EVALUATION CONTEXT (for reference only — do NOT let this override your own assessment):
 {prior_context}
 
 Step 1: Think about whether the response directly answers the question (relevancy).
 Step 2: Think about whether the response is practically useful (helpfulness).
 Step 3: Think about whether the response is well-structured and clear (coherence).
-Step 4: Consider the prior evaluation results — if tools failed or hallucinations were found, factor that into quality.
+Step 4: Only penalize quality if there are CONCRETE issues: tool calls that returned errors, fabricated file paths/URLs, or factual contradictions. Do NOT penalize quality just because a prior check flagged "unverified claims" — general knowledge answers are acceptable.
 
 Now score each dimension from 0.0 (worst) to 1.0 (best).
 
@@ -1500,7 +1564,13 @@ class GraphEvaluator:
     # ── Full re-evaluation ───────────────────────────────────────────────────
 
     async def _get_all_exchanges(self) -> list[dict]:
-        """Read ALL user-assistant exchanges from every Redis session (uncapped)."""
+        """
+        Read ALL user-assistant exchanges from every Redis session (uncapped).
+
+        Also loads eval context (tool calls, memory, etc.) from the
+        ``eval_context:{session_id}`` key when available, so re-evaluations
+        can use all 5 DAG nodes instead of just 2.
+        """
         if self._redis is None:
             return []
         exchanges: list[dict] = []
@@ -1516,6 +1586,19 @@ class GraphEvaluator:
                     history = await self._redis.lrange(key, 0, -1)  # ALL entries
                     session_id = key.decode() if isinstance(key, bytes) else key
                     session_id = session_id.replace("conversation:", "")
+
+                    # Try to load rich eval context for this session
+                    eval_ctx: dict = {}
+                    try:
+                        raw_ctx = await self._redis.get(f"eval_context:{session_id}")
+                        if raw_ctx:
+                            import json as _json
+                            eval_ctx = _json.loads(
+                                raw_ctx.decode("utf-8") if isinstance(raw_ctx, bytes) else raw_ctx
+                            )
+                    except Exception:
+                        pass  # eval context is optional
+
                     for item in history:
                         if isinstance(item, bytes):
                             item = item.decode("utf-8", errors="ignore")
@@ -1525,6 +1608,11 @@ class GraphEvaluator:
                                 "session_id": session_id,
                                 "user": parts[0],
                                 "assistant": parts[1],
+                                # Eval context (may be empty for older sessions)
+                                "tool_calls_made": eval_ctx.get("tool_calls_made", []),
+                                "tools_available": eval_ctx.get("tools_available", []),
+                                "tool_results": eval_ctx.get("tool_results", []),
+                                "memory_context": eval_ctx.get("memory_context", ""),
                             })
                 except Exception as e:
                     logger.debug("Re-eval: error reading session %s: %s", key, e)
@@ -1584,6 +1672,10 @@ class GraphEvaluator:
                 assistant_message=assistant_msg,
                 session_id=session_id,
                 timestamp=time.time(),
+                tool_calls_made=ex.get("tool_calls_made", []),
+                tools_available=ex.get("tools_available", []),
+                tool_results=ex.get("tool_results", []),
+                memory_context=ex.get("memory_context", ""),
             )
             try:
                 gr = await asyncio.wait_for(

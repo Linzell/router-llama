@@ -145,6 +145,11 @@ class Settings(BaseSettings):
     # Empty = all allowed. Patterns are checked with "in" (partial match)
     SKILLS_ALLOWLIST: str = ""
 
+    # Evaluation sampling rate for real-time eval hooks (0.0-1.0).
+    # 1.0 = evaluate every exchange, 0.3 = ~30% of plain exchanges.
+    # Tool-using exchanges are always evaluated regardless of this setting.
+    EVAL_SAMPLE_RATE: float = 0.3
+
     @field_validator("DEFAULT_MODEL", mode="before")
     @classmethod
     def _default_model_non_negative(cls, v: int) -> int:

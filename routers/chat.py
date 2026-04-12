@@ -369,6 +369,11 @@ async def _eval_hook(
 
     Called via asyncio.create_task() so it never blocks the response.
     Silently skips if the evaluator is not initialized or exchange is trivial.
+
+    Applies sampling: only evaluates a fraction of exchanges to reduce Qwen
+    load in production.  Tool-using exchanges are always evaluated (they
+    provide the richest signal), while plain knowledge exchanges are sampled
+    at ~30%.
     """
     try:
         evaluator = getattr(request.app.state, "auto_evaluator", None)
@@ -379,6 +384,17 @@ async def _eval_hook(
             return
         if len(assistant_content.strip()) < 10:
             return
+
+        # Sampling: always evaluate tool-using exchanges (rare and high-value).
+        # For plain exchanges, sample at ~30% to reduce eval model load.
+        has_tools = bool(tool_calls_made) or bool(tool_results)
+        if not has_tools:
+            import random
+            _EVAL_SAMPLE_RATE = float(
+                getattr(request.app.state.settings, "EVAL_SAMPLE_RATE", 0.3)
+            )
+            if random.random() > _EVAL_SAMPLE_RATE:
+                return
 
         # Import here to avoid circular imports at module level
         from models.eval_graph import EvalExchange
@@ -418,6 +434,11 @@ async def _persist(
     *,
     messages: Optional[list[dict[str, Any]]] = None,
     response: Optional[dict[str, Any]] = None,
+    tool_calls_made: Optional[list[dict]] = None,
+    tools_available: Optional[list[dict]] = None,
+    tool_results: Optional[list[dict]] = None,
+    memory_context: str = "",
+    system_prompt: str = "",
 ) -> None:
     """
     Save a completed turn to both memory tiers and evaluate for lessons.
@@ -426,6 +447,8 @@ async def _persist(
     Long-term (Qdrant): delegated to store_exchange() which applies the
     organic storage logic (min length, dedup, explicit keyword override).
     Meta-learning: evaluates tool usage patterns and stores lessons.
+    Eval context: stores tool/memory metadata in a separate Redis key so
+    future re-evaluations can use all 5 DAG nodes (not just 2).
 
     This coroutine is always fired as asyncio.create_task() so it runs in
     the background and never blocks the response path (~100-200 ms saved).
@@ -439,6 +462,31 @@ async def _persist(
         if messages and response:
             asyncio.create_task(
                 memory.evaluate_and_store_lesson(messages, response, session_id)
+            )
+
+        # Store rich eval context so re-evaluations have tool/memory data.
+        # Uses a separate Redis key per session (overwritten each turn — only
+        # latest turn's context matters for eval).  Expires after 7 days to
+        # avoid unbounded growth.
+        if memory.redis_client:
+            import json as _json
+            eval_ctx = {
+                "tool_calls_made": (tool_calls_made or [])[:10],
+                "tools_available": [
+                    {"type": t.get("type", ""), "function": {"name": t.get("function", {}).get("name", "")}}
+                    for t in (tools_available or [])[:20]
+                ],
+                "tool_results": [
+                    {"name": tr.get("name", ""), "content": tr.get("content", "")[:500]}
+                    for tr in (tool_results or [])[:10]
+                ],
+                "memory_context": memory_context[:1000],
+                "system_prompt_size": len(system_prompt),
+            }
+            await memory.redis_client.set(
+                f"eval_context:{session_id}",
+                _json.dumps(eval_ctx, default=str),
+                ex=7 * 86400,  # 7 day TTL
             )
     except Exception as exc:
         logger.warning("_persist failed (session=%s): %s", session_id, exc)
@@ -532,7 +580,12 @@ async def _stream_with_memory(
                 if final_content and user_content:
                     # Fire-and-forget: don't delay the last SSE chunk.
                     asyncio.create_task(
-                        _persist(memory, session_id, user_content, final_content)
+                        _persist(
+                            memory, session_id, user_content, final_content,
+                            tools_available=tools_available,
+                            memory_context=memory_context,
+                            system_prompt=system_prompt,
+                        )
                     )
                     # Real-time DAG evaluation (also fire-and-forget).
                     if request is not None:
@@ -1019,13 +1072,20 @@ async def openai_chat_completions(request: Request, body: OAIChatRequest) -> Any
             final_msg = data["choices"][0].get("message", {})
             final_text = _extract_content(final_msg)
             if user_content and final_text and not final_msg.get("tool_calls"):
-                asyncio.create_task(
-                    _persist(memory, session_id, user_content, final_text)
-                )
-                # Real-time DAG evaluation (fire-and-forget)
                 _tool_results = [
                     m for m in tool_exec_messages if m.get("role") == "tool"
                 ]
+                asyncio.create_task(
+                    _persist(
+                        memory, session_id, user_content, final_text,
+                        tool_calls_made=final_msg.get("tool_calls", []),
+                        tools_available=extra_passthrough.get("tools", []),
+                        tool_results=_tool_results,
+                        memory_context="\n".join(memories) if memories else "",
+                        system_prompt=enriched[0].get("content", "") if enriched else "",
+                    )
+                )
+                # Real-time DAG evaluation (fire-and-forget)
                 asyncio.create_task(
                     _eval_hook(
                         request, session_id, user_content, final_text,
@@ -1066,7 +1126,14 @@ async def openai_chat_completions(request: Request, body: OAIChatRequest) -> Any
         msg = data["choices"][0].get("message", {})
         txt = _extract_content(msg)
         if user_content and txt and not msg.get("tool_calls"):
-            asyncio.create_task(_persist(memory, session_id, user_content, txt))
+            asyncio.create_task(
+                _persist(
+                    memory, session_id, user_content, txt,
+                    tools_available=extra_passthrough.get("tools", []),
+                    memory_context="\n".join(memories) if memories else "",
+                    system_prompt=enriched[0].get("content", "") if enriched else "",
+                )
+            )
             asyncio.create_task(
                 _eval_hook(
                     request, session_id, user_content, txt,
@@ -1131,6 +1198,10 @@ async def openai_chat_completions(request: Request, body: OAIChatRequest) -> Any
                     assistant_text,
                     messages=enriched,
                     response=data,
+                    tool_calls_made=message.get("tool_calls", []),
+                    tools_available=extra_passthrough.get("tools", []),
+                    memory_context="\n".join(memories) if memories else "",
+                    system_prompt=enriched[0].get("content", "") if enriched else "",
                 )
             )
             # Real-time DAG evaluation (fire-and-forget)
@@ -1302,7 +1373,13 @@ async def chat(request: Request, body: ChatRequest) -> ChatResponse:
         ) from exc
 
     assistant_text = _extract_content(data["choices"][0]["message"])
-    asyncio.create_task(_persist(memory, session_id, body.message, assistant_text))
+    asyncio.create_task(
+        _persist(
+            memory, session_id, body.message, assistant_text,
+            memory_context="\n".join(memories) if memories else "",
+            system_prompt=enriched[0].get("content", "") if enriched else "",
+        )
+    )
     asyncio.create_task(
         _eval_hook(
             request, session_id, body.message, assistant_text,
