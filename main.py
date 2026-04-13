@@ -482,6 +482,10 @@ async def lifespan(app: FastAPI):
     for llm in llm_pool:
         await llm.close()
 
+    # Close the shared httpx client used by tool executors.
+    from tools.executors import close_http_client
+    await close_http_client()
+
     await memory_manager.close()
 
 

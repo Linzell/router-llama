@@ -34,6 +34,82 @@ _TOOL_LABELS: dict[str, str] = {
     "get_week_number": "ISO week number for any date",
 }
 
+# ── Dynamic tool selection ───────────────────────────────────────────────────
+# Keyword sets for each tool.  A tool's relevance score = number of query
+# tokens that match any of its keywords.  Compound phrases (e.g. "how much")
+# are included so the tokeniser can handle multi-word triggers.
+_TOOL_KEYWORDS: dict[str, set[str]] = {
+    "brave_web_search": {
+        "search", "find", "look", "lookup", "google", "web", "website", "site",
+        "link", "url", "information", "info", "what", "who", "when", "where",
+        "why", "how", "latest", "current", "article", "source", "reference",
+        "research", "wiki", "wikipedia", "explain", "meaning", "definition",
+    },
+    "brave_news_search": {
+        "news", "headline", "headlines", "today", "yesterday", "breaking",
+        "latest", "recent", "article", "press", "media", "report", "announced",
+        "happened", "event", "events", "update", "updates",
+    },
+    "calculator": {
+        "calculate", "calc", "math", "sum", "add", "subtract", "multiply",
+        "divide", "plus", "minus", "times", "percent", "percentage", "average",
+        "mean", "sqrt", "root", "power", "exponent", "log", "sin", "cos",
+        "tan", "formula", "equation", "computation", "arithmetic", "total",
+    },
+    "get_current_datetime": {
+        "time", "date", "day", "today", "now", "clock", "hour", "minute",
+        "month", "year", "week", "datetime", "timestamp", "morning",
+        "afternoon", "evening", "tonight", "midnight", "noon",
+    },
+    "get_user_location": {
+        "location", "locate", "where", "nearby", "near", "close", "local",
+        "city", "country", "region", "ip", "address", "geolocation", "geo",
+        "position", "coordinates", "latitude", "longitude",
+    },
+    "get_weather": {
+        "weather", "temperature", "forecast", "rain", "snow", "sunny", "cloudy",
+        "wind", "humidity", "storm", "cold", "hot", "warm", "celsius",
+        "fahrenheit", "degrees", "climate", "precipitation",
+    },
+    "convert_currency": {
+        "currency", "convert", "exchange", "rate", "dollar", "euro", "pound",
+        "yen", "usd", "eur", "gbp", "jpy", "money", "price", "cost",
+        "forex", "bitcoin", "crypto", "btc", "eth",
+    },
+    "convert_units": {
+        "convert", "unit", "units", "meter", "meters", "feet", "foot", "inch",
+        "inches", "mile", "miles", "kilometer", "km", "pound", "pounds", "kg",
+        "kilogram", "gram", "grams", "ounce", "liter", "gallon", "celsius",
+        "fahrenheit", "kelvin", "mph", "kph", "area", "volume", "weight",
+        "length", "height", "distance", "speed", "mass",
+    },
+    "convert_timezone": {
+        "timezone", "timezones", "zone", "convert", "time", "pst", "est",
+        "cst", "mst", "gmt", "utc", "cet", "jst", "ist", "aest",
+        "pacific", "eastern", "central", "mountain",
+    },
+    "calculate_date": {
+        "date", "days", "weeks", "months", "ago", "from", "before", "after",
+        "since", "until", "between", "difference", "duration", "deadline",
+        "birthday", "anniversary", "countdown", "remaining",
+    },
+    "get_week_number": {
+        "week", "iso", "number", "which", "calendar",
+    },
+    "generate_uuid": {
+        "uuid", "id", "unique", "identifier", "random", "generate", "guid",
+    },
+}
+
+# Maximum number of tools to inject per request when using dynamic selection.
+_MAX_TOOLS_PER_REQUEST = 6
+
+# Tools that are always included regardless of relevance (essential utilities).
+# These are lightweight and commonly needed as prerequisites for other tools.
+_ALWAYS_INCLUDE: frozenset[str] = frozenset({
+    "get_current_datetime",
+})
+
 logger = logging.getLogger(__name__)
 
 
@@ -204,6 +280,79 @@ class ToolRegistry:
                 schemas.append(AVAILABLE_TOOLS[tool_name])
 
         return schemas
+
+    def select_relevant_tools(
+        self,
+        query: str,
+        *,
+        max_tools: int = _MAX_TOOLS_PER_REQUEST,
+    ) -> list[dict[str, Any]]:
+        """Return only the top-K most relevant tool schemas for *query*.
+
+        Scoring is keyword-based: each enabled tool receives a relevance
+        score equal to the number of query tokens that appear in its
+        keyword set (see ``_TOOL_KEYWORDS``).
+
+        Tools listed in ``_ALWAYS_INCLUDE`` are always returned (they don't
+        count toward *max_tools*).  If fewer than 2 tools score > 0 the
+        method falls back to returning ALL enabled tools so the LLM can
+        still make a choice.
+
+        Args:
+            query: The user's latest message.
+            max_tools: Maximum number of scored tools to return (not
+                counting always-included tools).
+
+        Returns:
+            Filtered list of OpenAI tool schema dicts.
+        """
+        import re as _re
+
+        # Tokenise: lowercase, keep alphanumeric + hyphens
+        tokens = set(_re.findall(r"[a-z0-9]+", query.lower()))
+
+        scored: list[tuple[str, int]] = []
+        always: list[dict[str, Any]] = []
+
+        for tool_name in self._enabled_tools:
+            if tool_name not in AVAILABLE_TOOLS:
+                continue
+
+            # Always-include tools are added unconditionally
+            if tool_name in _ALWAYS_INCLUDE:
+                always.append(AVAILABLE_TOOLS[tool_name])
+                continue
+
+            keywords = _TOOL_KEYWORDS.get(tool_name, set())
+            score = len(tokens & keywords)
+            scored.append((tool_name, score))
+
+        # Sort by score descending, then alphabetically for determinism
+        scored.sort(key=lambda t: (-t[1], t[0]))
+
+        # If very few tools matched, fall back to all enabled tools so the
+        # LLM still has options.  The threshold is "fewer than 2 tools
+        # scored > 0".
+        positive = [name for name, sc in scored if sc > 0]
+        if len(positive) < 2:
+            logger.debug(
+                "select_relevant_tools: only %d tools matched — returning all %d enabled",
+                len(positive),
+                len(self._enabled_tools),
+            )
+            return self.get_enabled_tools_schema()
+
+        selected = always.copy()
+        for name, _score in scored[:max_tools]:
+            selected.append(AVAILABLE_TOOLS[name])
+
+        logger.debug(
+            "select_relevant_tools: query=%r → %d tools (from %d enabled)",
+            query[:80],
+            len(selected),
+            len(self._enabled_tools),
+        )
+        return selected
 
     def get_all_tools_schema(self) -> list[dict[str, Any]]:
         """

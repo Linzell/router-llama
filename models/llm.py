@@ -263,16 +263,16 @@ class LLMRouter:
         else:
             url = f"{self.endpoint}/v1/chat/completions"
 
-        # DEBUG: Log the actual payload being sent
-        logger.info(f"[DEBUG] Sending to upstream: {payload}")
+        # Log payload and response at DEBUG level (not INFO) to avoid
+        # flooding production logs with full request/response bodies.
+        logger.debug("Sending to upstream: %s", payload)
 
         for attempt in (1, 2):
             t0 = time.perf_counter()
             try:
                 response = await client.post(url, json=payload)
 
-                # DEBUG: Log the response status
-                logger.info(f"[DEBUG] Upstream response status: {response.status_code}")
+                logger.debug("Upstream response status: %s", response.status_code)
 
                 # 503 = model still loading
                 if response.status_code == 503:

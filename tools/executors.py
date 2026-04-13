@@ -23,6 +23,36 @@ import pytz
 logger = logging.getLogger(__name__)
 
 
+# ── Shared httpx client ───────────────────────────────────────────────────────
+# Lazily created on first use to avoid event-loop issues at import time.
+# Uses connection pooling, so all tool executors share the same TCP connections.
+
+_http_client: httpx.AsyncClient | None = None
+
+
+def _get_http_client(timeout: float = 30.0) -> httpx.AsyncClient:
+    """Return (and lazily create) a module-level shared httpx.AsyncClient."""
+    global _http_client
+    if _http_client is None or _http_client.is_closed:
+        _http_client = httpx.AsyncClient(
+            timeout=timeout,
+            limits=httpx.Limits(
+                max_connections=20,
+                max_keepalive_connections=10,
+            ),
+            follow_redirects=True,
+        )
+    return _http_client
+
+
+async def close_http_client() -> None:
+    """Gracefully close the shared client (call on app shutdown)."""
+    global _http_client
+    if _http_client is not None and not _http_client.is_closed:
+        await _http_client.aclose()
+        _http_client = None
+
+
 # ── Date / Time ───────────────────────────────────────────────────────────────
 
 
@@ -55,14 +85,14 @@ async def brave_web_search(query: str, count: int = 5) -> dict[str, Any]:
     if not api_key:
         return {"success": False, "error": "BRAVE_API_KEY not set.", "query": query}
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.get(
-                "https://api.search.brave.com/res/v1/web/search",
-                headers={"Accept": "application/json", "X-Subscription-Token": api_key},
-                params={"q": query, "count": min(count, 20)},
-            )
-            resp.raise_for_status()
-            data = resp.json()
+        client = _get_http_client()
+        resp = await client.get(
+            "https://api.search.brave.com/res/v1/web/search",
+            headers={"Accept": "application/json", "X-Subscription-Token": api_key},
+            params={"q": query, "count": min(count, 20)},
+        )
+        resp.raise_for_status()
+        data = resp.json()
         results = [
             {
                 "title": r.get("title", ""),
@@ -87,14 +117,14 @@ async def brave_news_search(
     if not api_key:
         return {"success": False, "error": "BRAVE_API_KEY not set.", "query": query}
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.get(
-                "https://api.search.brave.com/res/v1/news/search",
-                headers={"Accept": "application/json", "X-Subscription-Token": api_key},
-                params={"q": query, "count": min(count, 20), "freshness": freshness},
-            )
-            resp.raise_for_status()
-            data = resp.json()
+        client = _get_http_client()
+        resp = await client.get(
+            "https://api.search.brave.com/res/v1/news/search",
+            headers={"Accept": "application/json", "X-Subscription-Token": api_key},
+            params={"q": query, "count": min(count, 20), "freshness": freshness},
+        )
+        resp.raise_for_status()
+        data = resp.json()
         results = [
             {
                 "title": r.get("title", ""),
@@ -272,33 +302,33 @@ async def get_user_location(
     ]
 
     last_error = "All geolocation providers failed."
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        for url, parser, label in providers:
-            try:
-                resp = await client.get(url, headers={"User-Agent": "router-llama/1.0"})
-                resp.raise_for_status()
-                result = parser(resp.json(), target)
-                if result["success"]:
-                    logger.debug("get_user_location: %s ok for %s", label, target)
-                    return result
-                # Provider returned a logical error (bad IP, etc.) — no point
-                # trying the fallback for the same bad input.
+    client = _get_http_client()
+    for url, parser, label in providers:
+        try:
+            resp = await client.get(url, headers={"User-Agent": "router-llama/1.0"})
+            resp.raise_for_status()
+            result = parser(resp.json(), target)
+            if result["success"]:
+                logger.debug("get_user_location: %s ok for %s", label, target)
                 return result
-            except httpx.HTTPStatusError as exc:
-                last_error = f"{label} HTTP {exc.response.status_code}"
-                logger.warning(
-                    "get_user_location: %s — trying next provider", last_error
-                )
-            except httpx.ConnectError:
-                last_error = f"{label} unreachable"
-                logger.warning(
-                    "get_user_location: %s — trying next provider", last_error
-                )
-            except Exception as exc:
-                last_error = f"{label}: {exc}"
-                logger.warning(
-                    "get_user_location: %s — trying next provider", last_error
-                )
+            # Provider returned a logical error (bad IP, etc.) — no point
+            # trying the fallback for the same bad input.
+            return result
+        except httpx.HTTPStatusError as exc:
+            last_error = f"{label} HTTP {exc.response.status_code}"
+            logger.warning(
+                "get_user_location: %s — trying next provider", last_error
+            )
+        except httpx.ConnectError:
+            last_error = f"{label} unreachable"
+            logger.warning(
+                "get_user_location: %s — trying next provider", last_error
+            )
+        except Exception as exc:
+            last_error = f"{label}: {exc}"
+            logger.warning(
+                "get_user_location: %s — trying next provider", last_error
+            )
 
     logger.error("get_user_location: all providers failed for %s", target)
     return {"success": False, "error": last_error}
@@ -357,10 +387,10 @@ async def get_weather(
 
     url = "https://api.open-meteo.com/v1/forecast"
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.get(url, params=params)
-            resp.raise_for_status()
-            data = resp.json()
+        client = _get_http_client()
+        resp = await client.get(url, params=params)
+        resp.raise_for_status()
+        data = resp.json()
         current = data.get("current_weather", {})
         current_weather = {
             "time": current.get("time", ""),
@@ -407,10 +437,10 @@ async def convert_currency(
     """
     url = f"https://open.er-api.com/v6/latest/{from_currency.upper()}"
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.get(url)
-            resp.raise_for_status()
-            data = resp.json()
+        client = _get_http_client()
+        resp = await client.get(url)
+        resp.raise_for_status()
+        data = resp.json()
         rates = data.get("rates", {})
         if to_currency.upper() not in rates:
             return {
@@ -460,7 +490,7 @@ async def convert_units(value: float, from_unit: str, to_unit: str) -> dict[str,
     # Weight conversions (to kilograms)
     weight_to_kg = {
         "kilogram": 1, "kilograms": 1, "kg": 1,
-        "gram": 0.001, "grams": 1, "g": 0.001,
+        "gram": 0.001, "grams": 0.001, "g": 0.001,
         "milligram": 0.000001, "milligrams": 0.000001, "mg": 0.000001,
         "pound": 0.453592, "pounds": 0.453592, "lb": 0.453592, "lbs": 0.453592,
         "ounce": 0.0283495, "ounces": 0.0283495, "oz": 0.0283495,

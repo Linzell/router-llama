@@ -44,6 +44,41 @@ from .executors import execute_tool_call
 
 logger = logging.getLogger(__name__)
 
+# ── Tool result cache for deterministic tools ────────────────────────────────
+# These tools always return the same result for the same arguments,
+# so we can cache them to avoid redundant computation / API calls.
+_DETERMINISTIC_TOOLS: frozenset[str] = frozenset({
+    "calculator",
+    "convert_units",
+    "get_week_number",
+    "calculate_date",
+    "convert_timezone",
+})
+
+# Simple bounded cache: (tool_name, args_json) → result dict.
+# Max 256 entries, LRU eviction.
+_tool_cache: dict[tuple[str, str], dict] = {}
+_TOOL_CACHE_MAX = 256
+
+
+def _cache_key(name: str, arguments: dict) -> tuple[str, str]:
+    """Stable cache key: tool name + sorted JSON of arguments."""
+    return (name, json.dumps(arguments, sort_keys=True, ensure_ascii=False))
+
+
+def _cache_get(key: tuple[str, str]) -> dict | None:
+    return _tool_cache.get(key)
+
+
+def _cache_put(key: tuple[str, str], result: dict) -> None:
+    if len(_tool_cache) >= _TOOL_CACHE_MAX:
+        # Evict oldest entry (first inserted)
+        try:
+            _tool_cache.pop(next(iter(_tool_cache)))
+        except StopIteration:
+            pass
+    _tool_cache[key] = result
+
 # ── Generic-format tool call helpers ─────────────────────────────────────────
 # Matches one complete <tool_call>…</tool_call> block (non-greedy, DOTALL).
 _GENERIC_BLOCK_RE = re.compile(
@@ -312,21 +347,24 @@ class ToolCallHandler:
         self, tool_calls: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
         """
-        Execute multiple tool calls.
+        Execute multiple tool calls in parallel using asyncio.gather.
 
         Args:
             tool_calls: List of tool call dictionaries
 
         Returns:
-            List of tool execution results
+            List of tool execution results (order preserved)
         """
-        results = []
+        import asyncio
 
-        for tool_call in tool_calls:
-            result = await self._execute_single_tool_call(tool_call)
-            results.append(result)
+        if len(tool_calls) == 1:
+            return [await self._execute_single_tool_call(tool_calls[0])]
 
-        return results
+        results = await asyncio.gather(
+            *(self._execute_single_tool_call(tc) for tc in tool_calls),
+            return_exceptions=False,
+        )
+        return list(results)
 
     async def _execute_single_tool_call(
         self, tool_call: dict[str, Any]
@@ -368,9 +406,27 @@ class ToolCallHandler:
                 ),
             }
 
-        # Execute the tool
+        # Execute the tool (with caching for deterministic tools)
         try:
-            result = await execute_tool_call(function_name, arguments)
+            cache_hit = False
+            if function_name in _DETERMINISTIC_TOOLS:
+                key = _cache_key(function_name, arguments)
+                cached = _cache_get(key)
+                if cached is not None:
+                    result = cached
+                    cache_hit = True
+                    logger.debug(
+                        "Tool cache HIT: %s(%s)", function_name, key[1][:80]
+                    )
+
+            if not cache_hit:
+                result = await execute_tool_call(function_name, arguments)
+                # Store in cache if deterministic and successful
+                if (
+                    function_name in _DETERMINISTIC_TOOLS
+                    and result.get("success", True)
+                ):
+                    _cache_put(key, result)
 
             return {
                 "tool_call_id": tool_id,
@@ -598,7 +654,26 @@ def inject_tools(request_body: dict[str, Any], tool_registry, agent_registry=Non
     if not should_inject_tools(request_body, tool_registry, agent_registry):
         return request_body
 
-    router_tools = tool_registry.get_enabled_tools_schema()
+    # ── Dynamic tool selection ─────────────────────────────────────────
+    # Extract the user's last message to score tool relevance.
+    user_query = ""
+    messages = request_body.get("messages", [])
+    for msg in reversed(messages):
+        if msg.get("role") == "user":
+            content = msg.get("content", "")
+            if isinstance(content, str):
+                user_query = content
+            elif isinstance(content, list):
+                # Multi-part content (text + images)
+                user_query = " ".join(
+                    p.get("text", "") for p in content if isinstance(p, dict)
+                )
+            break
+
+    if user_query:
+        router_tools = tool_registry.select_relevant_tools(user_query)
+    else:
+        router_tools = tool_registry.get_enabled_tools_schema()
 
     # Merge agent tool schemas (agent_<name> format)
     agent_tools = []
@@ -614,7 +689,7 @@ def inject_tools(request_body: dict[str, Any], tool_registry, agent_registry=Non
     updated.setdefault("tool_choice", "auto")
 
     logger.debug(
-        "inject_tools: injected %d router tools + %d agent tools",
+        "inject_tools: injected %d router tools + %d agent tools (dynamic selection)",
         len(router_tools),
         len(agent_tools),
     )

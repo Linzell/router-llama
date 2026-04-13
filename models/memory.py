@@ -74,6 +74,20 @@ DEDUP_THRESHOLD: float = 0.95
 # Lower than dedup — we want to catch "similar topic but conflicting info".
 CONTRADICTION_THRESHOLD: float = 0.75
 
+# ── Admission control ────────────────────────────────────────────────────────
+# Minimum importance score for a memory to be admitted to long-term storage.
+# Memories below this threshold are trivial (greetings, small talk) and not
+# worth the storage + retrieval cost.
+ADMISSION_MIN_IMPORTANCE: float = 0.15
+
+# Maximum ratio of the most frequent character to total alphanumeric chars.
+# Detects repetitive/junk content like "aaaaaaa" or "hahahahaha".
+ADMISSION_MAX_CHAR_REPETITION: float = 0.5
+
+# Minimum ratio of alphanumeric characters to total characters.
+# Filters out content that is mostly punctuation/whitespace/noise.
+ADMISSION_MIN_ALNUM_RATIO: float = 0.3
+
 # Keywords that bypass the dedup check — explicit user intent wins.
 _EXPLICIT_STORE_KEYWORDS: tuple[str, ...] = (
     "remember", "save", "note that", "retiens", "sauvegarde", "note que",
@@ -103,23 +117,105 @@ INITIAL_STRENGTH: float = 1.0
 
 def _compute_strength(
     initial_strength: float, created_at: float, half_life_days: float,
-    last_accessed: float = 0.0,
+    last_accessed: float = 0.0, access_count: int = 0,
 ) -> float:
     """
-    Compute current memory strength using exponential decay.
+    Compute current memory strength using ACT-R–inspired activation.
 
-    strength = initial_strength × 2^(−elapsed_days / half_life)
+    The model combines frequency (access_count) and recency (time since
+    last access) inspired by Anderson's ACT-R cognitive architecture:
 
-    We measure elapsed time from last_accessed (if ever recalled) or
-    created_at, so retrieval effectively "resets" the decay clock.
+        base_activation = ln(n × t^(−d))
+
+    where n = max(1, access_count), t = elapsed days since last access,
+    d ≈ 0.5 (decay exponent).  The raw activation is then normalised to
+    [0, initial_strength] using the sigmoid function and scaled by the
+    half-life so that important memories (larger half_life) retain more
+    strength.
+
+    This replaces the simpler ``initial_strength × 2^(−t / half_life)``
+    with a model that rewards memories accessed frequently AND recently.
+
+    Falls back gracefully when access_count == 0 (new memories).
     """
     if half_life_days <= 0:
         return 0.0
+
     reference_time = max(created_at, last_accessed) if last_accessed else created_at
     elapsed_days = (time.time() - reference_time) / 86400.0
     if elapsed_days <= 0:
         return initial_strength
-    return initial_strength * math.pow(2.0, -elapsed_days / half_life_days)
+
+    # ACT-R decay exponent (Anderson & Schooler, 1991)
+    _ACT_R_DECAY = 0.5
+
+    n = max(1, access_count)
+    # Base-level activation: ln(n * t^(-d))
+    #   = ln(n) + (-d) * ln(t)
+    #   = ln(n) - d * ln(t)
+    activation = math.log(n) - _ACT_R_DECAY * math.log(max(elapsed_days, 0.001))
+
+    # Normalise activation to [0, 1] via sigmoid, then scale.
+    # The half_life_days acts as a temperature — longer half-life
+    # ≈ more important memory ≈ slower effective decay.
+    # We scale the activation by (7 / half_life_days) so that a 7-day
+    # half-life gives the "neutral" mapping, shorter half-lives make
+    # the sigmoid steeper (faster decay), longer ones make it shallower.
+    temperature = half_life_days / 7.0
+    sigmoid = 1.0 / (1.0 + math.exp(-activation / max(temperature, 0.01)))
+
+    return initial_strength * sigmoid
+
+
+def _passes_admission_control(text: str, importance: float, force: bool = False) -> bool:
+    """
+    Lightweight admission gate — reject low-quality content before embedding.
+
+    Checks:
+      1. Importance threshold (skip trivial exchanges).
+      2. Alphanumeric ratio (reject noise/punctuation-heavy content).
+      3. Character repetition (reject "aaaa", "hahaha" type content).
+
+    Returns True if the memory should be admitted, False to reject.
+    Forced stores (explicit "remember" commands) bypass all checks.
+    """
+    if force:
+        return True
+
+    if importance < ADMISSION_MIN_IMPORTANCE:
+        logger.debug(
+            "Admission rejected: importance %.2f < %.2f",
+            importance, ADMISSION_MIN_IMPORTANCE,
+        )
+        return False
+
+    if not text:
+        return False
+
+    total_chars = len(text)
+    alnum_chars = sum(1 for c in text if c.isalnum())
+
+    # Alphanumeric ratio check
+    if total_chars > 0 and (alnum_chars / total_chars) < ADMISSION_MIN_ALNUM_RATIO:
+        logger.debug(
+            "Admission rejected: alnum ratio %.2f < %.2f",
+            alnum_chars / total_chars, ADMISSION_MIN_ALNUM_RATIO,
+        )
+        return False
+
+    # Character repetition check (only on alphanumeric chars)
+    if alnum_chars > 10:
+        from collections import Counter
+        char_counts = Counter(c.lower() for c in text if c.isalnum())
+        most_common_count = char_counts.most_common(1)[0][1]
+        if (most_common_count / alnum_chars) > ADMISSION_MAX_CHAR_REPETITION:
+            logger.debug(
+                "Admission rejected: char repetition %.2f > %.2f",
+                most_common_count / alnum_chars, ADMISSION_MAX_CHAR_REPETITION,
+            )
+            return False
+
+    return True
 
 
 def _importance_to_half_life(importance: float, is_error: bool = False, is_explicit: bool = False) -> float:
@@ -327,6 +423,9 @@ class MemoryManager:
                     timeout=60,
                 )
 
+        # Ensure payload indexes for filter queries (idempotent).
+        await self._ensure_payload_indexes()
+
         self.vector_store = QdrantVectorStore(
             client=self._qdrant_sync,
             collection_name=_COLLECTION,
@@ -407,6 +506,29 @@ class MemoryManager:
 
         except Exception as exc:
             logger.error("Legacy migration check failed: %s", exc)
+
+    async def _ensure_payload_indexes(self) -> None:
+        """Create payload indexes on memory collections for filter performance.
+
+        Index creation is idempotent — Qdrant silently ignores requests to
+        create indexes that already exist.
+        """
+        indexes = [
+            ("created_at", qdrant_models.PayloadSchemaType.FLOAT),
+            ("half_life_days", qdrant_models.PayloadSchemaType.FLOAT),
+            ("metadata.session_id", qdrant_models.PayloadSchemaType.KEYWORD),
+        ]
+        for collection_name in (_COLLECTION, _LESSONS_COLLECTION, _INSIGHTS_COLLECTION):
+            for field, schema_type in indexes:
+                try:
+                    await self._qdrant_async.create_payload_index(
+                        collection_name=collection_name,
+                        field_name=field,
+                        field_schema=schema_type,
+                    )
+                except Exception:
+                    pass  # Index already exists or collection missing
+        logger.info("Payload indexes ensured on memory collections")
 
     # ── Embeddings ────────────────────────────────────────────────────────────
 
@@ -644,6 +766,10 @@ Only return true if they genuinely conflict (e.g. different values for the same 
           - layer: RAW_EXCHANGE initially
         """
         if self.vector_store is None:
+            return
+
+        # Admission control — reject low-quality content before embedding.
+        if not _passes_admission_control(text, importance, force=force):
             return
 
         half_life = _importance_to_half_life(importance, is_error=is_error, is_explicit=is_explicit)
@@ -1070,7 +1196,10 @@ Return only JSON like: [{{"type": "name", "value": "Charlie", "confidence": 0.9}
                 created_at = meta.get("created_at", time.time())
                 half_life = meta.get("half_life_days", 14.0)
                 last_accessed = meta.get("last_accessed", 0.0)
-                strength = _compute_strength(INITIAL_STRENGTH, created_at, half_life, last_accessed)
+                access_count = meta.get("access_count", 0)
+                strength = _compute_strength(
+                    INITIAL_STRENGTH, created_at, half_life, last_accessed, access_count
+                )
                 if strength >= DECAY_PRUNE_THRESHOLD:
                     results.append(d.page_content)
 
@@ -1274,6 +1403,7 @@ Return JSON: {{"insight": "the insight text", "summary": "brief one-line summary
                     payload.get("created_at", time.time()),
                     payload.get("half_life_days", DEFAULT_HALF_LIFE_DAYS),
                     payload.get("last_accessed", 0.0),
+                    payload.get("access_count", 0),
                 )
                 if strength < 0.2:
                     continue
@@ -1454,12 +1584,13 @@ Return JSON: {{"insight": "the insight text", "summary": "brief one-line summary
                     half_life = payload.get("half_life_days", DEFAULT_HALF_LIFE_DAYS)
                     last_accessed = payload.get("last_accessed", 0.0)
                     initial_str = payload.get("strength", INITIAL_STRENGTH)
+                    access_count = payload.get("access_count", 0)
 
                     # Skip memories without timestamps (legacy data)
                     if created_at == 0:
                         continue
 
-                    strength = _compute_strength(initial_str, created_at, half_life, last_accessed)
+                    strength = _compute_strength(initial_str, created_at, half_life, last_accessed, access_count)
 
                     if strength < DECAY_PRUNE_THRESHOLD:
                         ids_to_delete.append(point.id)
@@ -1592,6 +1723,7 @@ Return JSON: {{"insight": "the insight text", "summary": "brief one-line summary
                             payload.get("created_at", time.time()),
                             payload.get("half_life_days", DEFAULT_HALF_LIFE_DAYS),
                             payload.get("last_accessed", 0.0),
+                            payload.get("access_count", 0),
                         )
                         if s >= 0.5:
                             strong += 1

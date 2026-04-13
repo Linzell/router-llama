@@ -1065,7 +1065,7 @@ class EvalGraph:
     # ── Initialization ────────────────────────────────────────────────────────
 
     async def initialize(self) -> None:
-        """Ensure the Qdrant eval collection exists."""
+        """Ensure the Qdrant eval collection exists and has payload indexes."""
         if self._qdrant is None:
             self._initialized = True
             return
@@ -1084,9 +1084,30 @@ class EvalGraph:
                     ),
                 )
                 logger.info("Created eval collection %r", _COLLECTION)
+
+            # Ensure payload indexes for filtered queries (idempotent).
+            await self._ensure_payload_indexes(_COLLECTION)
             self._initialized = True
         except Exception as exc:
             logger.error("Failed to initialize EvalGraph: %s", exc)
+
+    async def _ensure_payload_indexes(self, collection_name: str) -> None:
+        """Create payload indexes used in filter queries (idempotent)."""
+        from qdrant_client import models as qdrant_models
+
+        indexes = [
+            ("timestamp", qdrant_models.PayloadSchemaType.FLOAT),
+            ("session_id", qdrant_models.PayloadSchemaType.KEYWORD),
+        ]
+        for field, schema_type in indexes:
+            try:
+                await self._qdrant.create_payload_index(
+                    collection_name=collection_name,
+                    field_name=field,
+                    field_schema=schema_type,
+                )
+            except Exception:
+                pass  # Index likely already exists
 
     # ── LLM call wrapper ─────────────────────────────────────────────────────
 
